@@ -568,7 +568,21 @@ def test_ai_added_samples_commit_only_with_successful_version(tmp_path: Path) ->
     assert failed_repository.list_versions(failed_task.task_id) == []
 
 
-def test_pipeline_failure_policies_retry_and_archive_raw(tmp_path: Path) -> None:
+def test_pipeline_failure_policies_retry_and_archive_raw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 固定仓储时钟：验证两种失败策略时，旧事件不能因慢速 CI 跨过退避期限而混入下一场景。
+    frozen_now = datetime.now(UTC)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen_now.astimezone(tz) if tz is not None else frozen_now.replace(tzinfo=None)
+
+    monkeypatch.setattr("backend.eim.repository.datetime", FrozenDatetime)
+    monkeypatch.setattr(
+        "backend.eim.repository.utc_now", lambda: frozen_now.isoformat(timespec="milliseconds"),
+    )
     repository, task, runtime, _connector = _setup(tmp_path)
 
     def publish(policy: str, version_id: str) -> None:
