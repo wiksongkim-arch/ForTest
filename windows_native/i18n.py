@@ -1407,6 +1407,10 @@ _EN_US.update({
 
 # 刷新结果需区分在线更新与本地回退，避免把旧缓存描述为最新在线结果。
 _ZH_TW.update({
+    "Codex 安装目录校验失败": "Codex 安裝目錄驗證失敗",
+    "另一个进程正在安装此 Codex 版本，请稍后重试": "另一個處理程序正在安裝此 Codex 版本，請稍後重試",
+    "Codex 安装目录暂时被占用或无法写入，请稍后重试": "Codex 安裝目錄暫時被占用或無法寫入，請稍後重試",
+    "Codex 安装目录无法恢复，已保留备份，请稍后重试": "Codex 安裝目錄無法還原，已保留備份，請稍後重試",
     "官方版本服务暂时受限，请稍后重试": "官方版本服務暫時受限，請稍後重試",
     "暂时无法读取官方版本信息，请稍后重试": "暫時無法讀取官方版本資訊，請稍後重試",
     "官方版本信息来源校验失败": "官方版本資訊來源驗證失敗",
@@ -1421,6 +1425,10 @@ _ZH_TW.update({
     "暂时无法连接官方目录，已显示内置和已安装版本，请稍后重试": "暫時無法連線官方目錄，已顯示內建和已安裝版本，請稍後重試",
 })
 _EN_US.update({
+    "Codex 安装目录校验失败": "Codex installation folder verification failed",
+    "另一个进程正在安装此 Codex 版本，请稍后重试": "Another process is installing this Codex version. Please try again later.",
+    "Codex 安装目录暂时被占用或无法写入，请稍后重试": "The Codex installation folder is busy or not writable. Please try again later.",
+    "Codex 安装目录无法恢复，已保留备份，请稍后重试": "The Codex installation folder could not be restored. A backup was kept. Please try again later.",
     "官方版本服务暂时受限，请稍后重试": "The official version service is temporarily limited. Please try again later.",
     "暂时无法读取官方版本信息，请稍后重试": "Official version information is temporarily unavailable. Please try again later.",
     "官方版本信息来源校验失败": "Official version information source verification failed",

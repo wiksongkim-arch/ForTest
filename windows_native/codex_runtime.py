@@ -29,6 +29,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 import requests
+from filelock import FileLock, Timeout as FileLockTimeout
 
 from windows_native.i18n import tr
 
@@ -42,6 +43,7 @@ _CATALOG_MAX_AGE_SECONDS = 6 * 60 * 60
 _CATALOG_REFRESH_INTERVAL = 30
 _MAX_CATALOG_BYTES = 8 * 1024 * 1024
 _MAX_RELEASE_PAGE_BYTES = 2 * 1024 * 1024
+_INSTALL_LOCK_TIMEOUT = 1
 _EXTERNAL_CACHE_MAX_AGE_SECONDS = 5 * 60
 _MAX_DOWNLOAD_BYTES = 350 * 1024 * 1024
 # 压缩包与解压体积分别设限：官方 0.169.1 主程序已超过旧的 350 MiB。
@@ -916,7 +918,9 @@ class CodexRuntimeManager:
                 f"Codex 运行时版本不匹配，期望 {expected_version}，实际输出 {version_output.strip() or '未知'}"
             )
 
-    def _install(self, version: str) -> Path:
+    def _validated_managed_runtime(self, version: str) -> Path | None:
+        """缓存与并发安装结果必须通过相同校验，不能仅凭文件存在就接受。"""
+
         target = self._managed_path(version)
         if target.is_file():
             try:
@@ -925,17 +929,54 @@ class CodexRuntimeManager:
                 self._probe(target, kind="sdk", expected_version=version)
                 return target
             except CodexRuntimeError:
-                package = (self.package_root / version).resolve()
-                expected = self.package_root.resolve() / version
-                if package != expected:
-                    raise CodexRuntimeError("拒绝清理未通过路径校验的 Codex 运行时")
-                shutil.rmtree(package)
+                pass
+        return None
+
+    def _assert_package_path(self, package: Path) -> None:
+        """禁止把目录联接或符号链接当作可修复的版本目录移动、替换或清理。"""
+
+        if (package.is_symlink() or package.is_junction()
+                or package.resolve() != self.package_root.resolve() / package.name):
+            raise CodexRuntimeError(tr("Codex 安装目录校验失败"))
+
+    @staticmethod
+    def _replace_directory(source: Path, destination: Path) -> None:
+        """Windows 刚探测过的 EXE 可能短暂被扫描或占用，仅对此类错误有界重试。"""
+
+        for attempt in range(6):
+            try:
+                os.replace(source, destination)
+                return
+            except OSError as exc:
+                transient = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in {5, 32, 33}
+                if not transient or attempt == 5:
+                    raise
+                time.sleep(min(0.2 * 2 ** attempt, 2))
+
+    def _install(self, version: str) -> Path:
+        try:
+            self.runtime_root.mkdir(parents=True, exist_ok=True)
+            # 进程内锁不能约束其他实例；同一版本的下载与发布必须共享文件锁。
+            with FileLock(str(self.runtime_root / f".install-{version}.lock"), timeout=_INSTALL_LOCK_TIMEOUT):
+                return self._install_locked(version)
+        except FileLockTimeout:
+            raise CodexRuntimeError(tr("另一个进程正在安装此 Codex 版本，请稍后重试")) from None
+        except OSError:
+            raise CodexRuntimeError(tr("Codex 安装目录暂时被占用或无法写入，请稍后重试")) from None
+
+    def _install_locked(self, version: str) -> Path:
+        package = self.package_root / version
+        self._assert_package_path(package)
+        existing = self._validated_managed_runtime(version)
+        if existing is not None:
+            return existing
         self.runtime_root.mkdir(parents=True, exist_ok=True)
         self.package_root.mkdir(parents=True, exist_ok=True)
         temporary_root = Path(
             tempfile.mkdtemp(prefix=f".{version}-", dir=str(self.runtime_root))
         )
         archive_path = temporary_root / "codex.zip"
+        retain_temporary = False
         try:
             asset = self._release_asset(version)
             self._download_asset(asset, archive_path)
@@ -948,7 +989,6 @@ class CodexRuntimeManager:
             # 安装阶段同时验证两种入口，确保唯一二进制可供两种协议共用。
             self._probe(executable_path, kind="cli", expected_version=version)
             self._probe(executable_path, kind="sdk", expected_version=version)
-            package = self.package_root / version
             _atomic_write_json(
                 staged_package / "runtime.json",
                 {
@@ -959,14 +999,37 @@ class CodexRuntimeManager:
                     "installed_at": self.clock(),
                 },
             )
-            os.replace(staged_package, package)
+            self._assert_package_path(package)
+            # Windows 不能直接用目录覆盖已有目录（空目录也会 WinError 5）。
+            # 新包校验通过后再移开不完整缓存，失败则恢复原目录，避免提前删除。
+            previous = temporary_root / "previous"
+            if package.exists():
+                existing = self._validated_managed_runtime(version)
+                if existing is not None:
+                    return existing
+                self._replace_directory(package, previous)
+            try:
+                self._replace_directory(staged_package, package)
+            except OSError:
+                if previous.exists():
+                    try:
+                        if package.exists():
+                            raise OSError("Destination changed during publication")
+                        self._replace_directory(previous, package)
+                    except OSError:
+                        # 恢复仍受占用时保留备份，清理逻辑不能吞掉用户原有目录。
+                        retain_temporary = True
+                        raise CodexRuntimeError(tr("Codex 安装目录无法恢复，已保留备份，请稍后重试")) from None
+                else:
+                    self._assert_package_path(package)
+                    existing = self._validated_managed_runtime(version)
+                    if existing is not None:
+                        return existing
+                raise
             return self._managed_path(version)
-        except FileExistsError:
-            if target.is_file():
-                return target
-            raise CodexRuntimeError(f"Codex {version} 的本地目录已存在但安装不完整") from None
         finally:
-            shutil.rmtree(temporary_root, ignore_errors=True)
+            if not retain_temporary:
+                shutil.rmtree(temporary_root, ignore_errors=True)
 
     def install_and_switch(self, version: str) -> dict[str, Any]:
         """需要时下载版本，并让 CLI 与 SDK 后续任务共同使用它。"""
