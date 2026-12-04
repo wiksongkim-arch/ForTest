@@ -2,7 +2,7 @@ English | [简体中文](eim-monitoring.md)
 
 # EIM Monitoring Guide
 
-> EIM still requires real G0 acceptance in an independent test organization. Public builds hide the entry and do not start its background runtime by default. Controlled testers can set `FORTEST_ENABLE_EIM=1` before launch; remove it or set it to `0`, then restart, to disable EIM again.
+EIM Monitoring is enabled by default and opens directly from the sidebar. Tasks still require authorization, configuration, and an explicit start. For troubleshooting, set `FORTEST_ENABLE_EIM=0` before launch and restart to temporarily disable the module; removing it restores the default.
 
 EIM Monitoring uses the bundled and hash-verified DWS v1.0.60 runtime to receive DingTalk group events continuously and archive them to DingTalk Docs, Sheets, or AI Tables. Every connection has an isolated ForTest configuration directory and never reads a user's global DWS sign-in state.
 

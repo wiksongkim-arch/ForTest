@@ -6,7 +6,7 @@ on:
       tag:
         description: Existing version tag to publish
         required: true
-        default: v0.2.18
+        default: v0.2.18.261204003
         type: string
 
 # 发布流程仅在发布步骤使用 GitHub 短期令牌，不保存长期凭据。
@@ -144,11 +144,11 @@ jobs:
 
           ## Highlights
 
-          - Fixed Codex CLI catalog refresh failures caused by GitHub REST API rate limits; uses the official Git HTTPS tag service without requiring Git or a token.
-          - Added short-lived refresh caching, offline fallback, and clear localized status messages without changing the selected runtime.
-          - Successful refreshes clear stale errors; cached and local fallback results are explicitly labeled.
-          - API-limited package metadata falls back to the official release page while retaining file-specific SHA-256, exact download size, x64, version, exec, and app-server checks.
-          - Includes Simplified Chinese, Traditional Chinese, and English adaptation and regression coverage.
+          - EIM Monitoring is enabled by default, including sidebar navigation, connection settings, task workbenches, logs, recycle bin, and tray access.
+          - Fixed Windows access-denied errors when publishing downloaded Codex CLI packages, with bounded retries, safe cache replacement, installation locks, and rollback.
+          - Uses the full dated iteration product version: base.yymmddxxx, with the date in Asia/Shanghai and a three-digit daily iteration.
+          - Update checks support legacy and dated versions; Windows binary version fields use compatible numeric components while product text and asset names retain the full version.
+          - Adjusted the sidebar footer and EIM overview grids so the full version and localized actions remain readable in narrow windows.
 
           ## Assets
 
@@ -160,7 +160,7 @@ jobs:
           ## Notes
 
           - Requires 64-bit Windows 10 version 1809 or later, or Windows 11.
-          - EIM has not completed real G0 acceptance in an independent test organization. Its entry and background runtime are disabled by default; only controlled testers should enable it with ``FORTEST_ENABLE_EIM=1``.
+          - EIM Monitoring is enabled by default. Connect your own DingTalk account, configure a source and destination, and explicitly start tasks; existing running tasks follow the saved restore preference.
           - DingTalk's official event stream excludes messages sent by the currently authorized OAuth account. ForTest shows this boundary in the UI and does not bypass it with polling or private APIs.
           - The installer is not Authenticode-signed and Windows may display a SmartScreen warning. Download only from this Release and verify SHA-256 first.
           - Jenkins, model, and document services require the user's own accounts, network access, data, and permissions.

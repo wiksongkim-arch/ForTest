@@ -10,13 +10,14 @@ A native Windows desktop tool developed with the assistance of Codex for softwar
 
 ForTest is a Windows desktop tool developed with the assistance of Codex for software test engineers. It turns repetitive and fragmented testing work into clear, reusable, and traceable workflows, reducing the need to switch repeatedly among requirement documents, models, test case templates, and deployment platforms.
 
-The current release is a fully native Windows x64 desktop application. It does not depend on a browser interface and does not start Streamlit, FastAPI, or a local web service. It contains **Jenkins Quick Deploy**, **Test Case Generation**, and a default-off **EIM Monitoring internal-preview module**.
+The current release is a fully native Windows x64 desktop application. It does not depend on a browser interface and does not start Streamlit, FastAPI, or a local web service. It contains **Jenkins Quick Deploy**, **Test Case Generation**, and **EIM Monitoring**.
 
-## v0.2.18 Highlights
+## v0.2.18.261204003 Highlights
 
-- Fixed 403 errors when refreshing Codex CLI versions under GitHub REST API rate limits. The catalog now uses the official Git HTTPS tag service without requiring Git installation or a token.
-- Repeated refreshes reuse a short-lived cache. Offline or unavailable services retain cached and local versions with a clear status, and successful refreshes clear previous errors.
-- When the official API is limited, package metadata falls back to the same official release page while retaining file-specific SHA-256, download-size, architecture, and runtime checks.
+- EIM Monitoring is enabled by default. Open connections, task workbenches, logs, and the recycle bin from the sidebar without setting an environment variable.
+- Fixed Windows access-denied errors during Codex CLI installation with bounded retries, incomplete-cache recovery, cross-process exclusion, and rollback on failure.
+- Product versions follow `base.yymmddxxx`, using the date in Asia/Shanghai and a three-digit daily iteration from `001` to `999`. This release is `0.2.18.261204003`.
+- Update checks understand both legacy three-part versions and dated iterations. The installer, Windows product version, and sidebar display use the new format.
 
 ## Core Capabilities
 
@@ -36,7 +37,7 @@ The current release primarily uses **document MCP integration** for online docum
 
 ### EIM Monitoring
 
-> EIM still requires real G0 acceptance in an independent test organization. Public builds hide the entry and do not start its background runtime by default. Controlled testers can set `FORTEST_ENABLE_EIM=1` before launch; remove it or set it to `0`, then restart, to disable EIM again.
+EIM Monitoring is visible by default. Complete DingTalk authorization and configure the source group and archive destination before explicitly starting a task. Previously running tasks follow the restore preference under Connection and Runtime Settings.
 
 EIM Monitoring receives DingTalk group events through a pinned, verified DWS v1.0.60 runtime with an isolated configuration directory. Events pass through normalization, deduplication, restricted EIM DSL rules, and bounded retries before being written to DingTalk Docs, Sheets, or AI Tables. When commit status is uncertain, ForTest reads back the idempotency marker first; disconnect gaps that cannot be reconciled reliably are surfaced as Degraded.
 
@@ -73,17 +74,18 @@ This roadmap describes the current direction of exploration and is not a commitm
 - 64-bit operating system (x64)
 - A reachable Jenkins service and an account with the required permissions for Jenkins features
 - Network access and valid credentials for the relevant document and model services
-- For a controlled EIM trial, set `FORTEST_ENABLE_EIM=1` and use a DingTalk test account that can complete the official OAuth/QR flow, see the source group, and read and write the archive destination
+- For EIM, use a DingTalk account that can complete the official OAuth/QR flow, see the source group, and read and write the archive destination
 
 ### Installation and First Use
 
-1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest) and download `ForTest-Windows-x64-Setup-0.2.18.exe`.
-2. Compare the file against the SHA-256 value on the Release page, then run the installer. ForTest installs to the current user's directory by default and does not require administrator privileges.
-3. Start ForTest and complete the required setup shown on the home screen:
+1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest) and download `ForTest-Windows-x64-Setup-0.2.18.261204003.exe`.
+2. When upgrading from `0.2.18` or earlier, download and run the new installer directly; those versions do not recognize dated iteration tags in their update checker.
+3. Compare the file against the SHA-256 value on the Release page, then run the installer. ForTest installs to the current user's directory by default and does not require administrator privileges.
+4. Start ForTest and complete the required setup shown on the home screen:
    - Quick Deploy: enter the Jenkins URL, username, and API Token, then test the connection.
    - Test Case Generation: configure the document MCP, output destination, models, and prompts. When using Codex CLI, follow the in-app guidance to sign in or select a runtime.
-   - EIM Monitoring (controlled preview): set `FORTEST_ENABLE_EIM=1` before launch, open Connection and Runtime Settings, complete official DingTalk authorization, and confirm group discovery and event capabilities.
-4. Return to the relevant workspace and create a deployment, generation, or monitoring task.
+   - EIM Monitoring: open Connection and Runtime Settings, complete official DingTalk authorization, and confirm group discovery and event capabilities.
+5. Return to the relevant workspace and create a deployment, generation, or monitoring task.
 
 > The current public installer is not signed with an Authenticode certificate, so Windows may display an application reputation warning. Download it only from this repository's Releases and verify its SHA-256 first. Do not run a file whose source or digest does not match.
 
