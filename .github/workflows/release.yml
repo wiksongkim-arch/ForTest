@@ -6,7 +6,7 @@ on:
       tag:
         description: Existing version tag to publish
         required: true
-        default: v0.2.17
+        default: v0.2.18
         type: string
 
 # 发布流程仅在发布步骤使用 GitHub 短期令牌，不保存长期凭据。
@@ -144,12 +144,11 @@ jobs:
 
           ## Highlights
 
-          - Fixed the incorrect executable-size error when selecting a newer Codex CLI version in Add/Edit AI Configuration.
-          - Supports official legacy ZIP and complete TAR.GZ packages, preserving execution servers, command runners, manifests, and resources.
-          - Retains official SHA-256, size, x64 PE, version, exec, and app-server checks; adds bounded extraction and unsafe-path, link, and duplicate-file rejection.
-          - Failed installations retain the previous runtime selection; CLI and SDK continue to share one selected version.
-          - Legacy cleanup now reads command lines and parent process IDs only for matching old services, preventing startup timeouts on busy Windows systems.
-          - Includes Simplified Chinese, Traditional Chinese, and English messages for new package validation errors.
+          - Fixed Codex CLI catalog refresh failures caused by GitHub REST API rate limits; uses the official Git HTTPS tag service without requiring Git or a token.
+          - Added short-lived refresh caching, offline fallback, and clear localized status messages without changing the selected runtime.
+          - Successful refreshes clear stale errors; cached and local fallback results are explicitly labeled.
+          - API-limited package metadata falls back to the official release page while retaining file-specific SHA-256, exact download size, x64, version, exec, and app-server checks.
+          - Includes Simplified Chinese, Traditional Chinese, and English adaptation and regression coverage.
 
           ## Assets
 

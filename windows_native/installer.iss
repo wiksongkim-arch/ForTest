@@ -1,6 +1,6 @@
-; ForTest 0.2.17 纯原生 Windows x64 安装器。
+; ForTest 0.2.18 纯原生 Windows x64 安装器。
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.17"
+  #define MyAppVersion "0.2.18"
 #endif
 
 #define MyAppName "ForTest"

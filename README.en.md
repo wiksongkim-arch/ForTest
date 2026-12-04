@@ -12,12 +12,11 @@ ForTest is a Windows desktop tool developed with the assistance of Codex for sof
 
 The current release is a fully native Windows x64 desktop application. It does not depend on a browser interface and does not start Streamlit, FastAPI, or a local web service. It contains **Jenkins Quick Deploy**, **Test Case Generation**, and a default-off **EIM Monitoring internal-preview module**.
 
-## v0.2.17 Highlights
+## v0.2.18 Highlights
 
-- Fixed the incorrect executable-size error when switching to newer Codex CLI versions in the Add/Edit AI Configuration dialog.
-- Supports official ZIP and complete TAR.GZ packages while preserving the execution server, command runner, and resources, so CLI and SDK tasks use the same selected version.
-- Retains official SHA-256, size, and x64 checks, and adds extraction limits plus unsafe-path, link, and duplicate-file rejection. Failed installations keep the previous selection.
-- Optimized legacy cleanup to inspect command lines and parent processes only for matching old services, avoiding startup timeouts on systems with many background processes.
+- Fixed 403 errors when refreshing Codex CLI versions under GitHub REST API rate limits. The catalog now uses the official Git HTTPS tag service without requiring Git installation or a token.
+- Repeated refreshes reuse a short-lived cache. Offline or unavailable services retain cached and local versions with a clear status, and successful refreshes clear previous errors.
+- When the official API is limited, package metadata falls back to the same official release page while retaining file-specific SHA-256, download-size, architecture, and runtime checks.
 
 ## Core Capabilities
 
@@ -78,7 +77,7 @@ This roadmap describes the current direction of exploration and is not a commitm
 
 ### Installation and First Use
 
-1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest) and download `ForTest-Windows-x64-Setup-0.2.17.exe`.
+1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest) and download `ForTest-Windows-x64-Setup-0.2.18.exe`.
 2. Compare the file against the SHA-256 value on the Release page, then run the installer. ForTest installs to the current user's directory by default and does not require administrator privileges.
 3. Start ForTest and complete the required setup shown on the home screen:
    - Quick Deploy: enter the Jenkins URL, username, and API Token, then test the connection.

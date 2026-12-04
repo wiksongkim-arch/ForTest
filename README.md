@@ -12,12 +12,11 @@ ForTest 是一款使用 Codex 参与开发、面向软件测试工程师的 Wind
 
 当前版本为纯 Windows x64 桌面应用，不依赖浏览器界面，也不会启动 Streamlit、FastAPI 或本地 Web 服务；目前包含 **Jenkins 快捷部署**、**测试用例生成**，以及默认关闭的 **EIM 监听内部试运行模块**。
 
-## v0.2.17 更新摘要
+## v0.2.18 更新摘要
 
-- 修复 AI 配置新增/编辑弹窗切换新版 Codex CLI 时误报“可执行文件大小异常”的问题。
-- 兼容官方 ZIP 与完整 TAR.GZ 包，保留执行服务器、命令运行器及资源目录，保证切换后 CLI 和 SDK 使用同一版本。
-- 下载继续校验官方 SHA-256、大小和 x64 架构；解压新增总量限制及不安全路径、链接、重复文件拦截，失败时保留原版本。
-- 优化历史进程清理：只对精确命中的旧版服务读取命令行和父进程，避免后台进程较多时启动超时。
+- 修复 Codex CLI 版本目录刷新受到 GitHub REST API 限流时出现 403 错误的问题；改用官方 Git HTTPS 标签服务，无需额外安装 Git 或配置令牌。
+- 连续刷新复用短时缓存；断网或官方服务不可用时保留缓存与本地版本，并明确显示当前结果来源，刷新成功后清除旧错误。
+- 下载元数据在官方 API 受限时回退到同一官方发布页，仍严格核对文件名对应的 SHA-256、下载大小、架构和运行能力。
 
 ## 核心能力
 
@@ -78,7 +77,7 @@ EIM 监听使用固定校验、独立配置目录的 DWS v1.0.60 接收钉钉群
 
 ### 安装与首次使用
 
-1. 打开 [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest)，下载 `ForTest-Windows-x64-Setup-0.2.17.exe`。
+1. 打开 [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest)，下载 `ForTest-Windows-x64-Setup-0.2.18.exe`。
 2. 对照 Release 页面提供的 SHA-256 校验值确认文件完整性，然后运行安装程序。ForTest 默认安装到当前用户目录，不要求管理员权限。
 3. 启动 ForTest，根据首页配置状态完成必要设置：
    - 快捷部署：填写 Jenkins 地址、用户名与 API Token，并检测连接。
