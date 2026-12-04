@@ -26,14 +26,15 @@ def cleanup_previous_native_application() -> list[int]:
     }
     current_pid = os.getpid()
     candidates: list[psutil.Process] = []
-    for process in psutil.process_iter(["pid", "exe", "cmdline"]):
+    # 读取其他程序的命令行可能等待系统超时；先按精确旧安装路径筛选。
+    for process in psutil.process_iter(["pid", "exe"]):
         try:
             if process.pid == current_pid:
                 continue
             executable = Path(str(process.info.get("exe") or "")).resolve()
             if executable not in expected:
                 continue
-            command = [str(item) for item in (process.info.get("cmdline") or [])]
+            command = [str(item) for item in (process.cmdline() or [])]
             if any(item.lower() == "--service" for item in command):
                 continue
             candidates.extend(process.children(recursive=True))
@@ -71,17 +72,18 @@ def cleanup_legacy_desktop_processes() -> list[int]:
     current_pid = os.getpid()
     services: list[psutil.Process] = []
     parent_ids: set[int] = set()
-    for process in psutil.process_iter(["pid", "name", "exe", "cmdline", "ppid"]):
+    # 启动只需要识别历史品牌服务，无需探测本机所有进程的命令行。
+    for process in psutil.process_iter(["pid", "name", "exe"]):
         try:
             info = process.info
             if info["pid"] == current_pid:
                 continue
             executable = str(info.get("exe") or "")
             name = str(info.get("name") or "")
-            command = [str(item) for item in (info.get("cmdline") or [])]
-            lowered = [item.lower() for item in command]
             if Path(executable or name).name.lower() != "prdtocase.exe":
                 continue
+            command = [str(item) for item in (process.cmdline() or [])]
+            lowered = [item.lower() for item in command]
             if "--service" not in lowered:
                 continue
             index = lowered.index("--service")
@@ -89,7 +91,8 @@ def cleanup_legacy_desktop_processes() -> list[int]:
             if role not in {"backend", "frontend"}:
                 continue
             services.append(process)
-            parent_ids.add(int(info.get("ppid") or 0))
+            # Windows 的 ppid 查询会枚举系统快照，同样只对命中的旧服务读取。
+            parent_ids.add(process.ppid())
         except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
             continue
 

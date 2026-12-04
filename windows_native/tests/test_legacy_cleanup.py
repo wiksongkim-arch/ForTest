@@ -24,6 +24,9 @@ class _FakeProcess:
     def children(self, recursive: bool = False):
         return []
 
+    def cmdline(self):
+        return self.info["cmdline"]
+
     def terminate(self):
         self.terminated = True
 
@@ -53,3 +56,26 @@ def test_previous_native_cleanup_only_targets_exact_old_install(monkeypatch, tmp
     assert exact.terminated
     assert not unrelated.terminated
     assert not service.terminated
+
+
+def test_cleanup_never_reads_unrelated_process_command_lines(monkeypatch, tmp_path):
+    """其他程序的命令行可能阻塞，不能让旧品牌清理阻碍主窗口启动。"""
+
+    process = _FakeProcess(12346, tmp_path / "Other" / "Other.exe", [])
+    process.info.update(name="Other.exe", ppid=0)
+
+    def forbidden_command_line():
+        raise AssertionError("不应读取无关进程的命令行")
+
+    process.cmdline = forbidden_command_line
+
+    def process_iter(fields):
+        assert "cmdline" not in fields
+        assert "ppid" not in fields
+        return [process]
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(cleanup.psutil, "process_iter", process_iter)
+    assert cleanup.cleanup_previous_native_application() == []
+    assert cleanup.cleanup_legacy_desktop_processes() == []
+    assert not process.terminated
