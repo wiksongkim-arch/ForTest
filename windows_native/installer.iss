@@ -1,6 +1,10 @@
-; ForTest 0.2.18 纯原生 Windows x64 安装器。
+; ForTest 0.2.18.261204003 纯原生 Windows x64 安装器。
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.18"
+  #define MyAppVersion "0.2.18.261204003"
+#endif
+#ifndef MyWindowsVersion
+  ; Windows 数字资源每段限 16 位；完整日期迭代使用文本产品版本。
+  #define MyWindowsVersion "0.2.18.3"
 #endif
 
 #define MyAppName "ForTest"
@@ -13,11 +17,13 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher=ForTest
 AppComments=ForTest 测试与部署工具纯原生 Windows x64 桌面端
-VersionInfoVersion={#MyAppVersion}.0
+VersionInfoVersion={#MyWindowsVersion}
+VersionInfoTextVersion={#MyAppVersion}
 VersionInfoCompany=ForTest
 VersionInfoDescription=ForTest 安装程序
 VersionInfoProductName=ForTest
-VersionInfoProductVersion={#MyAppVersion}
+VersionInfoProductVersion={#MyWindowsVersion}
+VersionInfoProductTextVersion={#MyAppVersion}
 DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 UsePreviousAppDir=no

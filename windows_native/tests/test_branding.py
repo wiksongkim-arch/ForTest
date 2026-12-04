@@ -4,20 +4,21 @@ from __future__ import annotations
 
 import struct
 from pathlib import Path
+from windows_native.release_version import parse_release_version
 
 
 def test_brand_and_version_resources_are_consistent():
     root = Path(__file__).resolve().parents[1]
     version = (root / "VERSION").read_text(encoding="utf-8").strip()
-    assert version == "0.2.18"
+    assert version == "0.2.18.261204003"
     assert (root / "ForTest.spec").exists()
     assert not (root / "QAQ.spec").exists()
     assert not (root / "ForTester.spec").exists()
     assert not (root / "PRDtoCASE.spec").exists()
     resource = (root / "version_info.txt").read_text(encoding="utf-8")
-    version_tuple = ", ".join(version.split("."))
-    assert f"filevers=({version_tuple}, 0)" in resource
-    assert f"prodvers=({version_tuple}, 0)" in resource
+    version_tuple = ", ".join(map(str, parse_release_version(version).windows_parts))
+    assert f"filevers=({version_tuple})" in resource
+    assert f"prodvers=({version_tuple})" in resource
     assert f"u'FileVersion', u'{version}'" in resource
     assert "ForTest.exe" in resource
     installer = (root / "installer.iss").read_text(encoding="utf-8")
@@ -53,14 +54,15 @@ def test_windows_icon_contains_all_required_sizes():
     assert sizes == {16, 20, 24, 32, 40, 48, 64, 128, 256}
 
 
-def test_build_accepts_multi_digit_patch_versions():
+def test_build_uses_shared_date_iteration_version_metadata():
     root = Path(__file__).resolve().parents[1]
     build_script = (root / "build.ps1").read_text(encoding="utf-8")
-    assert "(?<patch>\\d+)" in build_script
-    assert "($versionMajor, $versionMinor, $versionPatch, 0)" in build_script
-    assert "例如 0.2.13" in build_script
+    assert "release_version.py" in build_script
+    assert "$versionMetadata.windows_parts" in build_script
+    assert "($versionMajor, $versionMinor, $versionPatch, $versionRevision)" in build_script
+    assert '"/DMyWindowsVersion=$windowsVersion"' in build_script
     readme = (root / "README.md").read_text(encoding="utf-8")
-    assert "递增 `0.0.1`" in readme
+    assert "yymmdd" in readme and "001" in readme and "999" in readme
 
 
 def test_settings_page_replaces_legacy_global_model_page():
@@ -79,6 +81,6 @@ def test_runtime_product_metadata_is_centralized():
     main = (root / "main.py").read_text(encoding="utf-8")
     window = (root / "ui" / "main_window.py").read_text(encoding="utf-8")
     assert 'PRODUCT_NAME = "ForTest"' in product
-    assert 'PRODUCT_VERSION = "0.2.18"' in product
+    assert 'PRODUCT_VERSION = "0.2.18.261204003"' in product
     assert "setApplicationName(PRODUCT_NAME)" in main
     assert "setWindowTitle(PRODUCT_NAME)" in window

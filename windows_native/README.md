@@ -6,8 +6,10 @@ FastAPI、Uvicorn、Streamlit、WebView，也不监听本地端口。
 
 ## 当前版本
 
-- 版本号：`0.2.18`
-- 后续每次发布固定在前一版本基础上递增 `0.0.1`，例如 `0.2.16`、`0.2.17`、`0.2.18`
+- 版本号：`0.2.18.261204003`
+- 版本格式：`major.minor.patch.yymmddxxx`，`yymmdd` 按 Asia/Shanghai 当天日期，`xxx` 为当日迭代 `001`–`999`；本次使用 `0.2.18.261204003`。
+- 界面、产品文本版本、标签和安装包使用完整版本；Windows 数字资源每段限 16 位，因此本次兼容映射为 `0.2.18.3`，更新检查比较完整日期迭代。
+- EIM 监听默认开放，无需启用变量；显式 `FORTEST_ENABLE_EIM=0` 可用于临时关闭。
 - 外观模式：跟随系统、浅色、深色
 - 任务模式：持久化任务列表与可配置的并行执行队列
 - 本地需求：支持 Markdown、TXT、DOCX、PDF、XLSX，并与在线文档共用生成流程
@@ -47,7 +49,7 @@ FastAPI、Uvicorn、Streamlit、WebView，也不监听本地端口。
 最终安装包位于：
 
 ```text
-windows_native\dist\installer\ForTest-Windows-x64-Setup-0.2.18.exe
+windows_native\dist\installer\ForTest-Windows-x64-Setup-0.2.18.261204003.exe
 ```
 
 构建生成的诊断、隐私审计和安装日志保存在本机 `windows_native/.build/`。

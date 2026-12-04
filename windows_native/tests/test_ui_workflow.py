@@ -764,9 +764,10 @@ def test_preloaded_window_consumes_snapshot_without_restarting_local_services(
     window.close()
 
 
-def test_eim_feature_flag_defaults_off_and_blocks_entry(app: QApplication) -> None:
-    assert not eim_feature_enabled({})
+def test_eim_explicit_opt_out_blocks_entry(app: QApplication) -> None:
+    assert eim_feature_enabled({})
     assert eim_feature_enabled({"FORTEST_ENABLE_EIM": " true "})
+    assert not eim_feature_enabled({"FORTEST_ENABLE_EIM": "0"})
     window = MainWindow(
         FakeService(),
         QIcon(),
@@ -775,6 +776,7 @@ def test_eim_feature_flag_defaults_off_and_blocks_entry(app: QApplication) -> No
         FakeDeploymentService(),
         onboarding_enabled=False,
         background_refresh_enabled=False,
+        eim_enabled=False,
     )
     try:
         assert window.nav_group.button(2).isHidden()
@@ -782,6 +784,32 @@ def test_eim_feature_flag_defaults_off_and_blocks_entry(app: QApplication) -> No
         assert window.stack.currentWidget() is window.home_page
         # 关闭开关时不得初始化连接、保留任务或长期监听线程。
         window._start_eim_background()
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_default_eim_entry_and_full_version_fit_sidebar(app: QApplication, monkeypatch) -> None:
+    monkeypatch.delenv("FORTEST_ENABLE_EIM", raising=False)
+    window = MainWindow(FakeService(), QIcon(), FakeTaskManager(), FakeThemeManager(),
+                        FakeDeploymentService(), onboarding_enabled=False,
+                        background_refresh_enabled=False)
+    window.resize(960, 700)
+    window.show()
+    app.processEvents()
+    try:
+        assert not window.nav_group.button(2).isHidden()
+        window.switch_page(2, refresh=False)
+        assert window.stack.currentWidget() is window.eim_page
+        label = window.findChild(QLabel, "versionLabel")
+        assert label.text() == "ForTest v0.2.18.261204003"
+        assert label.wordWrap()
+        # 完整版本文字必须在固定宽度侧栏内可见，不能与配置按钮互相挤压。
+        bounds = label.fontMetrics().boundingRect(
+            0, 0, label.width(), 1000, Qt.TextFlag.TextWordWrap, label.text(),
+        )
+        assert bounds.height() <= label.height()
+        assert not label.geometry().intersects(window.guide_button.geometry())
     finally:
         window.close()
         app.processEvents()
@@ -1532,7 +1560,7 @@ def test_window_branding_is_compact_and_language_switches_immediately(workflow):
     window, _service, _manager, _theme = workflow
     assert window.windowTitle() == "ForTest"
     assert not window.findChildren(QLabel, "brandIcon")
-    assert any(label.text() == "ForTest v0.2.18" for label in window.findChildren(QLabel))
+    assert any(label.text() == "ForTest v0.2.18.261204003" for label in window.findChildren(QLabel))
 
     window.change_language("en_US")
     assert [window.nav_group.button(index).text() for index in range(4)] == [

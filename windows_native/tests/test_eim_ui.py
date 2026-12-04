@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QScrollArea
 
 from windows_native.i18n import set_language, tr, translate_widget_tree
 from windows_native.ui.eim_pages import (
@@ -372,3 +372,27 @@ def test_source_field_semantics_translate_to_english(app: QApplication) -> None:
     )
     page.close()
     set_language("zh_CN")
+
+
+@pytest.mark.parametrize("language", ["zh_CN", "zh_TW", "en_US"])
+@pytest.mark.parametrize("width", [516, 900])
+def test_overview_actions_reflow_without_page_horizontal_overflow(app, language, width):
+    set_language(language)
+    page = EIMPage(_service())
+    page.resize(width, 650)
+    page.show()
+    for _ in range(3):
+        app.processEvents()
+    try:
+        scroll = page.findChild(QScrollArea)
+        assert scroll.horizontalScrollBar().maximum() == 0
+        buttons = [page.create_button, page.connection_button, page.import_button,
+                   page.logs_button, page.recycle_button]
+        viewport_width = scroll.viewport().width()
+        for button in buttons:
+            left = button.mapTo(scroll.widget(), button.rect().topLeft()).x()
+            assert 0 <= left and left + button.width() <= viewport_width
+            assert button.width() >= button.minimumSizeHint().width()
+    finally:
+        page.close()
+        set_language("zh_CN")

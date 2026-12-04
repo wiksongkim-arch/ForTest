@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from windows_native.product import PRODUCT_NAME, PRODUCT_VERSION
+from windows_native.product import PRODUCT_NAME, PRODUCT_VERSION, eim_feature_enabled
 from windows_native.lifecycle import lifecycle_event, request_application_exit
 from windows_native.i18n import set_language, tr, translate_widget_tree
 from windows_native.ui.config_page import ConfigPage
@@ -129,7 +129,7 @@ class MainWindow(QMainWindow):
         background_refresh_enabled: bool = True,
         startup_preloaded: bool = False,
         tray_enabled: bool = False,
-        eim_enabled: bool = False,
+        eim_enabled: bool | None = None,
     ):
         super().__init__()
         self.service = service
@@ -148,7 +148,7 @@ class MainWindow(QMainWindow):
         self._background_refresh_enabled = bool(background_refresh_enabled)
         self._startup_snapshot_applied = False
         self._tray_enabled = bool(tray_enabled)
-        self._eim_enabled = bool(eim_enabled)
+        self._eim_enabled = eim_feature_enabled() if eim_enabled is None else bool(eim_enabled)
         self._tray_icon: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._tray_show_action: QAction | None = None
@@ -210,7 +210,7 @@ class MainWindow(QMainWindow):
             button = QPushButton(label)
             button.setObjectName("nav")
             button.setCheckable(True)
-            # 真实 G0 完成前，EIM 只在内部试运行开关开启时显示入口。
+            # 默认展示 EIM；仅显式关闭时隐藏入口并阻止后台启动。
             if index == 2 and not self._eim_enabled:
                 button.setVisible(False)
             button.clicked.connect(
@@ -270,16 +270,17 @@ class MainWindow(QMainWindow):
         self.eim_recycle_page.back_requested.connect(self.show_eim)
 
         side_layout.addStretch()
-        version_row = QHBoxLayout()
+        # 长日期迭代版本独占一行，配置按钮另起一行，避免挤压固定宽度侧栏。
+        version_row = QVBoxLayout()
         version_row.setContentsMargins(5, 0, 0, 2)
         version = QLabel(f"{PRODUCT_NAME} v{PRODUCT_VERSION}")
         version.setObjectName("versionLabel")
+        version.setWordWrap(True)
         self.guide_button = QPushButton(tr("完成配置"))
         self.guide_button.setObjectName("guideRequiredButton")
         self.guide_button.clicked.connect(self.show_configuration_guide)
         version_row.addWidget(version)
-        version_row.addStretch()
-        version_row.addWidget(self.guide_button)
+        version_row.addWidget(self.guide_button, 0, Qt.AlignmentFlag.AlignLeft)
         side_layout.addLayout(version_row)
         self.user_card = UserCard(
             self.preferences.get_user_profile(),

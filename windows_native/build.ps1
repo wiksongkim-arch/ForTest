@@ -16,16 +16,6 @@ $buildRoot = Join-Path $nativeRoot '.build'
 $distRoot = Join-Path $nativeRoot 'dist'
 $pythonExe = Join-Path $venvRoot 'Scripts\python.exe'
 $version = (Get-Content -LiteralPath (Join-Path $nativeRoot 'VERSION') -Raw).Trim()
-$versionMatch = [regex]::Match(
-    $version,
-    '^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$'
-)
-if (-not $versionMatch.Success) {
-    throw "VERSION 必须由三个整数段组成，例如 0.2.13；当前值：$version"
-}
-$versionMajor = [int]$versionMatch.Groups['major'].Value
-$versionMinor = [int]$versionMatch.Groups['minor'].Value
-$versionPatch = [int]$versionMatch.Groups['patch'].Value
 $dwsVersion = '1.0.60'
 $dwsArchiveSha256 = 'cce1cb02fece17443957441207849f3dd465bb3261377dedc349d27046cedcb6'
 $dwsExecutableSha256 = '6eccc842f09e661fa3a1aefd2231b8ae849e9542903bf87da6499e24ab1ae3d3'
@@ -60,14 +50,14 @@ function Remove-SafeTree {
 
 function Write-VersionResource {
     param([Parameter(Mandatory = $true)][string]$TargetPath)
-    # Windows 版本资源使用整数元组，因此 0.2.13 会被准确写成 (0, 2, 13, 0)。
+    # 完整日期迭代写入文本资源；Windows 数字资源使用兼容的 16 位分段。
     $resource = @"
 # UTF-8
 # 此文件由 build.ps1 根据 VERSION 自动生成，请勿单独修改版本号。
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=($versionMajor, $versionMinor, $versionPatch, 0),
-    prodvers=($versionMajor, $versionMinor, $versionPatch, 0),
+    filevers=($versionMajor, $versionMinor, $versionPatch, $versionRevision),
+    prodvers=($versionMajor, $versionMinor, $versionPatch, $versionRevision),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -221,7 +211,6 @@ if (-not [Environment]::Is64BitOperatingSystem -or -not [Environment]::Is64BitPr
 }
 
 Initialize-DwsRuntime
-Write-VersionResource -TargetPath (Join-Path $nativeRoot 'version_info.txt')
 
 if ($Clean) {
     Write-Step 'Cleaning native desktop build artifacts'
@@ -239,6 +228,14 @@ if (-not (Test-Path -LiteralPath $pythonExe)) {
         throw 'Failed to create the native desktop build environment.'
     }
 }
+
+# 与更新检查共用版本解析规则，拒绝无效日期、零迭代和超出 Windows 范围的分段。
+$metadataJson = & $pythonExe (Join-Path $nativeRoot 'release_version.py') $version
+if ($LASTEXITCODE -ne 0) { throw 'VERSION 格式无效；请使用 0.2.18.261204003 形式的日期迭代版本。' }
+$versionMetadata = $metadataJson | ConvertFrom-Json
+$versionMajor, $versionMinor, $versionPatch, $versionRevision = $versionMetadata.windows_parts
+$windowsVersion = $versionMetadata.windows_version
+Write-VersionResource -TargetPath (Join-Path $nativeRoot 'version_info.txt')
 
 Write-Step 'Installing native desktop and build dependencies'
 $requirements = Join-Path $nativeRoot 'requirements-build.txt'
@@ -481,7 +478,7 @@ if (-not $SkipInstaller) {
     if (-not $isccExe) {
         throw 'Inno Setup compiler was not found.'
     }
-    & $isccExe "/DMyAppVersion=$version" (Join-Path $nativeRoot 'installer.iss')
+    & $isccExe "/DMyAppVersion=$version" "/DMyWindowsVersion=$windowsVersion" (Join-Path $nativeRoot 'installer.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
     $installer = Join-Path $distRoot "installer\ForTest-Windows-x64-Setup-$version.exe"
     if (-not (Test-Path -LiteralPath $installer)) {

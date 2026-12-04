@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import requests
 
 from windows_native.product import PRODUCT_VERSION
+from windows_native.release_version import parse_release_version
 
 
 _MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
@@ -23,9 +24,6 @@ _ALLOWED_DOWNLOAD_HOSTS = {
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 }
-_VERSION_PATTERN = re.compile(
-    r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$"
-)
 _SHA256_PATTERN = re.compile(r"(?:sha256:)?([0-9a-fA-F]{64})")
 
 
@@ -42,29 +40,14 @@ class UpdateState:
 
 
 def _normalized_version(value: object) -> str:
-    match = _VERSION_PATTERN.fullmatch(str(value or "").strip())
-    if match is None:
-        raise UpdateError("GitHub Release 版本号格式无效")
-    base = ".".join(match.groups()[:3])
-    return f"{base}-{match.group(4)}" if match.group(4) else base
+    try:
+        return parse_release_version(value).normalized
+    except (ValueError, OverflowError):
+        raise UpdateError("GitHub Release 版本号格式无效") from None
 
 
 def _version_key(value: object) -> tuple[Any, ...]:
-    version = _normalized_version(value)
-    match = _VERSION_PATTERN.fullmatch(version)
-    assert match is not None
-    prerelease = match.group(4)
-    prerelease_key = (
-        ((2, 0, ""),)
-        if prerelease is None
-        else tuple(
-            (0, int(part), "")
-            if part.isdigit()
-            else (1, 0, part.casefold())
-            for part in prerelease.split(".")
-        )
-    )
-    return (*(int(part) for part in match.groups()[:3]), prerelease_key)
+    return parse_release_version(_normalized_version(value)).sort_key
 
 
 class UpdateService:

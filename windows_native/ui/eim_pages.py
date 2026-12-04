@@ -8,7 +8,7 @@ from pathlib import Path
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QSize, QTimer, Signal, Qt
+from PySide6.QtCore import QEvent, QSize, QTimer, Signal, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -92,6 +92,47 @@ STATE_LABELS = {
     "dead_letter": "死信",
     "archive_raw": "归档原文",
 }
+
+
+class _ResponsiveGrid(QWidget):
+    """按控件实际文案宽度调整列数，避免英文与窄窗口撑宽整个页面。"""
+
+    def __init__(self, widgets: list[QWidget], max_columns: int):
+        super().__init__()
+        self._widgets = widgets
+        self._max_columns = max_columns
+        self._columns = 0
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setSpacing(10)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._reflow()
+
+    def _reflow(self) -> None:
+        spacing = self._grid.spacing()
+        item_width = max((item.sizeHint().width() for item in self._widgets), default=1)
+        columns = max(1, min(self._max_columns, (self.width() + spacing) // (item_width + spacing)))
+        if columns == self._columns:
+            return
+        self._columns = columns
+        for item in self._widgets:
+            self._grid.removeWidget(item)
+        for index, item in enumerate(self._widgets):
+            self._grid.addWidget(item, index // columns, index % columns)
+        for column in range(self._max_columns):
+            self._grid.setColumnStretch(column, 1 if column < columns else 0)
+        self.updateGeometry()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._reflow()
+
+    def event(self, event) -> bool:
+        result = super().event(event)
+        # 切换语言时宽度可能不变，但按钮文案变长后仍需重新计算列数。
+        if event.type() == QEvent.Type.LayoutRequest and hasattr(self, "_grid"):
+            self._reflow()
+        return result
 
 
 class _CurrentPageTabWidget(SmoothTabWidget):
@@ -407,7 +448,7 @@ class EIMPage(BasePage):
         self.content.addWidget(self.connection_banner)
 
         stats_frame, stats_layout = card(tr("任务概览"))
-        stats_grid = QGridLayout()
+        stat_tiles: list[QWidget] = []
         self.stats: dict[str, QLabel] = {}
         for index, (key, label) in enumerate(
             (
@@ -428,15 +469,15 @@ class EIMPage(BasePage):
             value.setObjectName("metricValue")
             caption = QLabel(tr(label))
             caption.setObjectName("muted")
+            caption.setWordWrap(True)
             tile_layout.addWidget(value)
             tile_layout.addWidget(caption)
-            stats_grid.addWidget(tile, index // 4, index % 4)
+            stat_tiles.append(tile)
             self.stats[key] = value
-        stats_layout.addLayout(stats_grid)
+        stats_layout.addWidget(_ResponsiveGrid(stat_tiles, 4))
         self.content.addWidget(stats_frame)
 
         actions_frame, actions_layout = card(tr("快捷操作"))
-        action_row = QHBoxLayout()
         self.create_button = QPushButton(tr("创建监听任务"))
         self.connection_button = QPushButton(tr("连接与运行设置"))
         self.import_button = QPushButton(tr("导入配置"))
@@ -447,16 +488,13 @@ class EIMPage(BasePage):
         self.import_button.clicked.connect(self._prepare_import)
         self.logs_button.clicked.connect(lambda: self.logs_requested.emit(""))
         self.recycle_button.clicked.connect(self.recycle_requested.emit)
-        for button in (
+        actions_layout.addWidget(_ResponsiveGrid([
             self.create_button,
             self.connection_button,
             self.import_button,
             self.logs_button,
             self.recycle_button,
-        ):
-            action_row.addWidget(button)
-        action_row.addStretch()
-        actions_layout.addLayout(action_row)
+        ], 5))
         self.content.addWidget(actions_frame)
 
         tasks_frame, tasks_layout = card(tr("监听任务"))

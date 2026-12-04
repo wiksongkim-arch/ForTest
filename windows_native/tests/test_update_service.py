@@ -40,27 +40,28 @@ class _Response:
 
 
 class _Session:
-    def __init__(self, installer: bytes):
+    def __init__(self, installer: bytes, *, version: str = "0.2.15"):
         self.installer = installer
         self.digest = hashlib.sha256(installer).hexdigest()
         self.download_host = "release-assets.githubusercontent.com"
+        self.version = version
 
     def get(self, url: str, **_kwargs):
         if "api.github.com" in url:
-            name = "ForTest-Windows-x64-Setup-0.2.15.exe"
+            name = f"ForTest-Windows-x64-Setup-{self.version}.exe"
             return _Response(
                 payload={
-                    "tag_name": "v0.2.15",
+                    "tag_name": f"v{self.version}",
                     "draft": False,
                     "prerelease": False,
                     "published_at": "2026-09-01T00:00:00Z",
-                    "html_url": "https://github.com/wiksongkim-arch/ForTest/releases/tag/v0.2.15",
+                    "html_url": f"https://github.com/wiksongkim-arch/ForTest/releases/tag/v{self.version}",
                     "assets": [
                         {
                             "name": name,
                             "browser_download_url": (
                                 "https://github.com/wiksongkim-arch/ForTest/"
-                                f"releases/download/v0.2.15/{name}"
+                                f"releases/download/v{self.version}/{name}"
                             ),
                             "size": len(self.installer),
                             "digest": f"sha256:{self.digest}",
@@ -111,3 +112,29 @@ def test_update_rejects_non_github_redirect_before_launch(tmp_path):
         service.download_and_launch(service.check_for_update())
 
     assert launched == []
+
+
+@pytest.mark.parametrize("current,latest,available", [
+    ("0.2.18", "0.2.18.261204003", True),
+    ("0.2.18.261204003", "0.2.18.261204003", False),
+    ("0.2.18.261204003", "0.2.18.261204004", True),
+    ("0.2.18.261204999", "0.2.18.261205001", True),
+    ("0.2.18.261204003", "0.2.18", False),
+    ("0.2.19", "0.2.18.261204999", False),
+])
+def test_date_iteration_update_detection(tmp_path, current, latest, available):
+    service = UpdateService(tmp_path, DesktopPreferences(tmp_path),
+                            session=_Session(_x64_pe(), version=latest), current_version=current)
+    update = service.check_for_update()
+    assert update["available"] is available
+    assert update["version"] == latest
+
+
+def test_date_iteration_installer_keeps_exact_filename_and_digest_checks(tmp_path):
+    session = _Session(_x64_pe(), version="0.2.18.261204003")
+    launched = []
+    service = UpdateService(tmp_path, DesktopPreferences(tmp_path), session=session,
+                            launcher=launched.append, current_version="0.2.18")
+    path = service.download_and_launch(service.check_for_update())
+    assert path.endswith("ForTest-Windows-x64-Setup-0.2.18.261204003.exe")
+    assert launched == [path]
