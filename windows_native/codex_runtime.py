@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import math
 import ntpath
 import os
 import re
@@ -22,6 +23,8 @@ import threading
 import time
 import zipfile
 from pathlib import Path, PurePosixPath
+from html.parser import HTMLParser
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.parse import urlparse
 
@@ -36,6 +39,9 @@ LEGACY_CODEX_CLI_ENV = "QAQ_CODEX_CLI_BIN"
 LEGACY_CODEX_SDK_ENV = "QAQ_CODEX_SDK_BIN"
 _STATE_SCHEMA = 2
 _CATALOG_MAX_AGE_SECONDS = 6 * 60 * 60
+_CATALOG_REFRESH_INTERVAL = 30
+_MAX_CATALOG_BYTES = 8 * 1024 * 1024
+_MAX_RELEASE_PAGE_BYTES = 2 * 1024 * 1024
 _EXTERNAL_CACHE_MAX_AGE_SECONDS = 5 * 60
 _MAX_DOWNLOAD_BYTES = 350 * 1024 * 1024
 # 压缩包与解压体积分别设限：官方 0.169.1 主程序已超过旧的 350 MiB。
@@ -50,6 +56,7 @@ _PACKAGE_ASSET_NAME = "codex-package-x86_64-pc-windows-msvc.tar.gz"
 _ARCHIVE_EXECUTABLE_NAME = _ASSET_NAME.removesuffix(".zip").casefold()
 _ENTRYPOINTS = ("codex.exe", _ARCHIVE_EXECUTABLE_NAME, "bin/codex.exe")
 _GITHUB_API = "https://api.github.com/repos/openai/codex"
+_GIT_REFS_URL = "https://github.com/openai/codex.git/info/refs?service=git-upload-pack"
 _ALLOWED_DOWNLOAD_HOSTS = {
     "github.com",
     "objects.githubusercontent.com",
@@ -59,6 +66,36 @@ _ALLOWED_DOWNLOAD_HOSTS = {
 
 class CodexRuntimeError(RuntimeError):
     """可安全展示给用户的 Codex 运行时错误。"""
+
+
+class _OfficialServiceError(CodexRuntimeError):
+    """携带服务端冷却时间，但不携带可能敏感的请求正文或地址。"""
+
+    def __init__(self, message: str, retry_at: float) -> None:
+        super().__init__(message)
+        self.retry_at = retry_at
+
+
+class _ReleaseAssetsParser(HTMLParser):
+    """按文件名关联官方发布页中的下载链接和摘要，不能借用相邻资产的摘要。"""
+
+    def __init__(self, version: str) -> None:
+        super().__init__()
+        self.version = version
+        self.links: dict[str, set[str]] = {}
+        self.digests: dict[str, set[str]] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        for name in (_PACKAGE_ASSET_NAME, _ASSET_NAME):
+            relative = f"/openai/codex/releases/download/rust-v{self.version}/{name}"
+            if tag == "a" and attributes.get("href") in {relative, "https://github.com" + relative}:
+                self.links.setdefault(name, set()).add("https://github.com" + relative)
+            if (
+                tag == "clipboard-copy"
+                and attributes.get("aria-label") == f"Copy to clipboard digest for {name}"
+            ):
+                self.digests.setdefault(name, set()).add(str(attributes.get("value") or ""))
 
 
 def _version_key(value: str) -> tuple[int, int, int]:
@@ -143,6 +180,8 @@ class CodexRuntimeManager:
         self.clock = clock
         self._lock = threading.RLock()
         self._external_cache: dict[str, tuple[float, list[dict[str, str]]]] = {}
+        self._catalog_retry_at = 0.0
+        self._api_retry_at = 0.0
         self._request_headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "ForTest-Codex-Runtime-Manager",
@@ -352,17 +391,145 @@ class CodexRuntimeManager:
             path = self._selection_path(normalized)
             return path.resolve() if path is not None and path.is_file() else None
 
+    def _request_retry_at(self, response: Any, minimum: float) -> float:
+        """同时识别秒数、HTTP 日期与 GitHub 配额重置时间，避免提前重复请求。"""
+
+        now = self.clock()
+        headers = getattr(response, "headers", {})
+        deadlines = [now + minimum]
+        retry_after = headers.get("Retry-After", "")
+        try:
+            deadlines.append(now + float(retry_after))
+        except (TypeError, ValueError):
+            try:
+                deadlines.append(parsedate_to_datetime(str(retry_after)).timestamp())
+            except (TypeError, ValueError, OverflowError):
+                pass
+        try:
+            deadlines.append(float(headers.get("X-RateLimit-Reset", "0")))
+        except (TypeError, ValueError):
+            pass
+        return max(value for value in deadlines if math.isfinite(value))
+
     def _request_json(self, url: str) -> Any:
+        if self.clock() < self._api_retry_at:
+            raise CodexRuntimeError(tr("官方版本服务暂时受限，请稍后重试"))
+        response = None
         try:
             response = self.session.get(
                 url,
                 headers=self._request_headers,
                 timeout=(10, 30),
             )
+            if getattr(response, "status_code", 200) in {403, 429}:
+                # 尊重官方冷却时间；后续安装直接走已验证的官方发布页，不反复请求 API。
+                self._api_retry_at = self._request_retry_at(response, 60)
+                raise CodexRuntimeError(tr("官方版本服务暂时受限，请稍后重试"))
             response.raise_for_status()
             return response.json()
-        except (requests.RequestException, TypeError, ValueError) as exc:
-            raise CodexRuntimeError(f"无法读取 OpenAI Codex 官方版本信息：{exc}") from None
+        except (requests.RequestException, TypeError, ValueError):
+            # 网络异常不能把带查询参数的请求地址或第三方响应正文送到界面。
+            raise CodexRuntimeError(tr("暂时无法读取官方版本信息，请稍后重试")) from None
+        finally:
+            if response is not None:
+                response.close()
+
+    def _request_official_bytes(self, url: str, *, content_type: str, limit: int, headers=None) -> bytes:
+        """有界读取官方 Git/发布页，拒绝非官方重定向和异常响应类型。"""
+
+        response = None
+        try:
+            response = self.session.get(
+                url, headers={"User-Agent": self._request_headers["User-Agent"],
+                              "Accept": content_type, **(headers or {})},
+                timeout=(10, 30), stream=True,
+            )
+            response.raise_for_status()
+            actual = urlparse(response.url)
+            expected = urlparse(url)
+            if (actual.scheme != "https" or actual.hostname != "github.com"
+                    or actual.path != expected.path or actual.query != expected.query):
+                raise CodexRuntimeError(tr("官方版本信息来源校验失败"))
+            if not response.headers.get("Content-Type", "").lower().startswith(content_type):
+                raise CodexRuntimeError(tr("官方版本信息格式异常"))
+            payload = bytearray()
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if len(payload) + len(chunk) > limit:
+                    raise CodexRuntimeError(tr("官方版本信息超过允许的大小"))
+                payload.extend(chunk)
+            return bytes(payload)
+        except requests.RequestException:
+            raise _OfficialServiceError(
+                tr("暂时无法读取官方版本信息，请稍后重试"),
+                self._request_retry_at(response, _CATALOG_REFRESH_INTERVAL),
+            ) from None
+        finally:
+            if response is not None:
+                response.close()
+
+    def _official_versions(self) -> list[str]:
+        """使用官方 Git HTTPS 标签广告，不依赖 REST 配额或本机 Git 安装。"""
+
+        payload = self._request_official_bytes(
+            _GIT_REFS_URL, content_type="application/x-git-upload-pack-advertisement",
+            limit=_MAX_CATALOG_BYTES, headers={"Git-Protocol": "version=1"},
+        )
+        position = 0
+        collected: set[str] = set()
+        last_flush = False
+        try:
+            if not payload.startswith(b"001e# service=git-upload-pack\n") or not payload.endswith(b"0000"):
+                raise ValueError("invalid advertisement")
+            while position < len(payload):
+                if position + 4 > len(payload):
+                    raise ValueError("truncated packet header")
+                length = int(payload[position:position + 4], 16)
+                position += 4
+                if length == 0:
+                    last_flush = True
+                    continue
+                last_flush = False
+                if length < 4 or position + length - 4 > len(payload):
+                    raise ValueError("truncated packet")
+                line = payload[position:position + length - 4].split(b"\x00", 1)[0].strip()
+                position += length - 4
+                parts = line.split(b" ", 1)
+                if len(parts) != 2 or not re.fullmatch(rb"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", parts[0]):
+                    continue
+                match = _TAG_PATTERN.fullmatch(parts[1].decode("ascii"))
+                if match is not None:
+                    version = match.group(1)
+                    if len(version) <= 64 and self._is_public_version(version):
+                        collected.add(version)
+            # 尾部的 0000 必须是独立结束包，不能被截断的数据包吞入引用名称。
+            if not last_flush:
+                raise ValueError("missing flush packet")
+        except (ValueError, UnicodeError):
+            raise CodexRuntimeError(tr("官方版本信息格式异常")) from None
+        if not collected:
+            raise CodexRuntimeError(tr("官方版本信息格式异常"))
+        return sorted(collected, key=_version_key, reverse=True)
+
+    def _catalog_cache(self) -> tuple[list[str], float]:
+        """损坏的缓存不影响本地版本显示，也不能让异常时间戳永久阻止刷新。"""
+
+        cache = _read_json(self.catalog_path)
+        raw = cache.get("versions")
+        versions = sorted(
+            {
+                item for item in (raw if isinstance(raw, list) else [])
+                if isinstance(item, str) and len(item) <= 64
+                and _VERSION_PATTERN.fullmatch(item) and self._is_public_version(item)
+            },
+            key=_version_key, reverse=True,
+        )
+        try:
+            fetched_at = float(cache.get("fetched_at") or 0)
+        except (TypeError, ValueError):
+            fetched_at = 0.0
+        if not math.isfinite(fetched_at) or not 0 <= fetched_at <= self.clock():
+            fetched_at = 0.0
+        return versions, fetched_at
 
     @staticmethod
     def _is_public_version(version: str) -> bool:
@@ -374,30 +541,23 @@ class CodexRuntimeManager:
         """从官方仓库读取稳定标签，并与本地版本合并。"""
 
         with self._lock:
-            cache = _read_json(self.catalog_path)
-            fetched_at = float(cache.get("fetched_at") or 0)
-            versions = cache.get("versions")
-            cache_fresh = (
-                isinstance(versions, list)
-                and self.clock() - fetched_at < _CATALOG_MAX_AGE_SECONDS
-            )
-            if force or not cache_fresh:
-                payload = self._request_json(f"{_GITHUB_API}/git/matching-refs/tags/rust-v")
-                if not isinstance(payload, list):
-                    raise CodexRuntimeError("OpenAI Codex 官方版本目录格式异常")
-                collected: set[str] = set()
-                for item in payload:
-                    if not isinstance(item, dict):
-                        continue
-                    match = _TAG_PATTERN.fullmatch(str(item.get("ref") or ""))
-                    if match is None:
-                        continue
-                    version = match.group(1)
-                    if self._is_public_version(version):
-                        collected.add(version)
-                versions = sorted(collected, key=_version_key, reverse=True)
-                if not versions:
-                    raise CodexRuntimeError("OpenAI Codex 官方版本目录中没有可用的稳定版")
+            versions, fetched_at = self._catalog_cache()
+            interval = _CATALOG_REFRESH_INTERVAL if force else _CATALOG_MAX_AGE_SECONDS
+            fresh = bool(versions) and fetched_at > 0 and self.clock() - fetched_at < interval
+            warning = ""
+            refreshed = False
+            if not fresh and self.clock() >= self._catalog_retry_at:
+                try:
+                    updated = self._official_versions()
+                except CodexRuntimeError as exc:
+                    self._catalog_retry_at = max(
+                        self.clock() + _CATALOG_REFRESH_INTERVAL, getattr(exc, "retry_at", 0),
+                    )
+                else:
+                    versions = updated
+                    refreshed = True
+                    self._catalog_retry_at = 0.0
+            if refreshed:
                 fetched_at = self.clock()
                 _atomic_write_json(
                     self.catalog_path,
@@ -407,25 +567,21 @@ class CodexRuntimeManager:
                         "versions": versions,
                     },
                 )
-            return self._catalog_view(
-                [str(item) for item in versions],
-                fetched_at,
-                refresh_external=force,
-            )
+            if not fresh and not refreshed:
+                warning = tr("暂时无法连接官方目录，已保留缓存和本地版本，请稍后重试") if versions else tr(
+                    "暂时无法连接官方目录，已显示内置和已安装版本，请稍后重试")
+            catalog = self._catalog_view(versions, fetched_at, refresh_external=force)
+            catalog.update(refreshed=refreshed, warning=warning)
+            return catalog
 
     def local_catalog(self) -> dict[str, Any]:
         """不访问网络，仅返回内置版、本地版和已有缓存。"""
 
         with self._lock:
-            cache = _read_json(self.catalog_path)
-            versions = [
-                str(item)
-                for item in cache.get("versions") or []
-                if _VERSION_PATTERN.fullmatch(str(item))
-            ]
+            versions, fetched_at = self._catalog_cache()
             return self._catalog_view(
                 versions,
-                float(cache.get("fetched_at") or 0),
+                fetched_at,
                 refresh_external=False,
             )
 
@@ -498,7 +654,10 @@ class CodexRuntimeManager:
         }
 
     def _release_asset(self, version: str) -> dict[str, str | int]:
-        payload = self._request_json(f"{_GITHUB_API}/releases/tags/rust-v{version}")
+        try:
+            payload = self._request_json(f"{_GITHUB_API}/releases/tags/rust-v{version}")
+        except CodexRuntimeError:
+            return self._release_asset_from_page(version)
         if not isinstance(payload, dict):
             raise CodexRuntimeError(f"Codex {version} 的官方发布信息格式异常")
         assets = {
@@ -525,6 +684,38 @@ class CodexRuntimeManager:
             }
         raise CodexRuntimeError(f"Codex {version} 没有 Windows x64 官方发布包")
 
+    def _release_asset_from_page(self, version: str) -> dict[str, str | int]:
+        """API 受限时读取同一官方发布页；缺少文件对应摘要时仍然拒绝安装。"""
+
+        payload = self._request_official_bytes(
+            f"https://github.com/openai/codex/releases/expanded_assets/rust-v{version}",
+            content_type="text/html", limit=_MAX_RELEASE_PAGE_BYTES,
+            headers={"Accept-Language": "en"},
+        )
+        parser = _ReleaseAssetsParser(version)
+        try:
+            parser.feed(payload.decode("utf-8"))
+            parser.close()
+        except (ValueError, UnicodeError):
+            raise CodexRuntimeError(tr("官方版本信息格式异常")) from None
+        for name in (_PACKAGE_ASSET_NAME, _ASSET_NAME):
+            links = parser.links.get(name, set())
+            if not links:
+                continue
+            digests = parser.digests.get(name, set())
+            if len(links) != 1 or len(digests) != 1:
+                raise CodexRuntimeError(tr("官方发布包摘要校验信息缺失或不一致"))
+            digest = next(iter(digests))
+            if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+                raise CodexRuntimeError(tr("官方发布包摘要校验信息缺失或不一致"))
+            return {
+                "url": next(iter(links)), "sha256": digest.split(":", 1)[1].lower(),
+                # 发布页的显示体积经过四舍五入，必须采用官方下载响应的准确长度。
+                "size": 0, "size_from_response": True,
+                "format": "tar.gz" if name == _PACKAGE_ASSET_NAME else "zip",
+            }
+        raise CodexRuntimeError(tr("官方发布页中没有可用的 Windows x64 安装包"))
+
     @staticmethod
     def _validate_download_host(url: str) -> None:
         parsed = urlparse(url)
@@ -533,8 +724,10 @@ class CodexRuntimeManager:
 
     def _download_asset(self, asset: dict[str, str | int], destination: Path) -> None:
         expected_size = int(asset["size"])
-        if expected_size <= 0 or expected_size > _MAX_DOWNLOAD_BYTES:
-            raise CodexRuntimeError("Codex 官方发布包大小异常")
+        from_response = expected_size == 0 and asset.get("size_from_response") is True
+        if not from_response and (expected_size <= 0 or expected_size > _MAX_DOWNLOAD_BYTES):
+            raise CodexRuntimeError(tr("Codex 官方发布包大小异常"))
+        response = None
         try:
             response = self.session.get(
                 str(asset["url"]),
@@ -545,6 +738,13 @@ class CodexRuntimeManager:
             )
             response.raise_for_status()
             self._validate_download_host(str(getattr(response, "url", asset["url"])))
+            if from_response:
+                try:
+                    expected_size = int(response.headers.get("Content-Length", "0"))
+                except (TypeError, ValueError):
+                    expected_size = 0
+                if not 0 < expected_size <= _MAX_DOWNLOAD_BYTES:
+                    raise CodexRuntimeError(tr("Codex 官方发布包大小异常"))
             digest = hashlib.sha256()
             written = 0
             with destination.open("wb") as stream:
@@ -552,14 +752,17 @@ class CodexRuntimeManager:
                     if not chunk:
                         continue
                     written += len(chunk)
-                    if written > _MAX_DOWNLOAD_BYTES:
+                    if written > _MAX_DOWNLOAD_BYTES or written > expected_size:
                         raise CodexRuntimeError("Codex 发布包超过允许的最大体积")
                     digest.update(chunk)
                     stream.write(chunk)
         except CodexRuntimeError:
             raise
-        except (requests.RequestException, OSError) as exc:
-            raise CodexRuntimeError(f"Codex 发布包下载失败：{exc}") from None
+        except (requests.RequestException, OSError):
+            raise CodexRuntimeError(tr("Codex 发布包下载失败，请检查网络后重试")) from None
+        finally:
+            if response is not None:
+                response.close()
         if written != expected_size:
             raise CodexRuntimeError("Codex 发布包下载不完整")
         if digest.hexdigest() != str(asset["sha256"]):

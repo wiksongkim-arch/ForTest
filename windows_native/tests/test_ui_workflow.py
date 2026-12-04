@@ -2126,6 +2126,75 @@ def test_edit_dialog_runtime_refresh_keeps_users_current_cli_version(workflow):
     dialog.close()
 
 
+@pytest.mark.parametrize("editing", [False, True])
+@pytest.mark.parametrize("outcome", ["updated", "recent", "offline"])
+def test_refresh_versions_replaces_stale_error_and_keeps_selection(workflow, editing, outcome):
+    """新增/编辑弹窗均明确显示刷新结果，不丢失选择且始终恢复依赖控件。"""
+
+    _window, service, _manager, _theme = workflow
+    host = DeferredAsyncHost()
+    panel = AIConfigurationsPanel(service, host)
+    configuration = {
+        "id": "saved-codex", "provider": "codex", "name": "Codex CLI",
+        "model": "gpt-5.6-terra", "codex_cli_source": "builtin",
+        "codex_cli_version": "0.147.0",
+    } if editing else None
+    dialog = AIConfigurationDialog(
+        service.get_ai_configurations()["providers"], service.get_local_codex_runtime_catalog(), configuration,
+    )
+    dialog.cli_version.setCurrentIndex(dialog.cli_version.findData("0.147.0"))
+    catalog = service.get_local_codex_runtime_catalog()
+    catalog.update(refreshed=outcome == "updated", warning="离线，已保留缓存" if outcome == "offline" else "")
+    service.get_codex_runtime_catalog = lambda **_kwargs: catalog
+    requests = []
+    dialog.cli_version_change_requested.connect(lambda *args: requests.append(args))
+    dialog.form_status.setText("旧的 403 请求失败")
+
+    panel._refresh_editor_versions(dialog)
+
+    assert dialog.form_status.text() == "正在刷新 Codex 版本目录…"
+    assert not dialog.cli_version.isEnabled()
+    assert not dialog.buttons.button(QDialogButtonBox.Save).isEnabled()
+    host.complete_next()
+    assert dialog.cli_version.currentData() == "0.147.0"
+    assert dialog.cli_version.isEnabled()
+    assert dialog.model_refresh.isEnabled()
+    assert dialog.buttons.button(QDialogButtonBox.Save).isEnabled()
+    assert requests == []
+    expected = {
+        "updated": "已更新 Codex 版本目录（2 个版本）",
+        "recent": "版本目录刚刚更新，已使用最新缓存",
+        "offline": "离线，已保留缓存",
+    }
+    assert dialog.form_status.text() == expected[outcome]
+    dialog.close()
+    panel.close()
+
+
+@pytest.mark.parametrize("language,expected", [
+    ("zh_CN", "已更新 Codex 版本目录（2 个版本）"),
+    ("zh_TW", "已更新 Codex 版本目錄（2 個版本）"),
+    ("en_US", "Codex version catalog updated (2 versions)"),
+])
+def test_version_refresh_success_uses_current_language(workflow, monkeypatch, language, expected):
+    """新状态文案覆盖三种受支持语言，不残留旧错误或中文回退文本。"""
+
+    import windows_native.i18n as i18n
+    monkeypatch.setattr(i18n, "_CURRENT_LANGUAGE", language)
+    _window, service, _manager, _theme = workflow
+    host = DeferredAsyncHost()
+    panel = AIConfigurationsPanel(service, host)
+    dialog = AIConfigurationDialog(
+        service.get_ai_configurations()["providers"], service.get_local_codex_runtime_catalog(),
+    )
+    panel._refresh_editor_versions(dialog)
+    host.complete_next()
+    assert dialog.form_status.text() == expected
+    assert dialog.cli_refresh.isEnabled()
+    dialog.close()
+    panel.close()
+
+
 def test_user_cli_version_activation_emits_new_and_previous_selection(workflow):
     """只有用户真实激活新版本时，才发出包含新旧版本的切换请求。"""
 

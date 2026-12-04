@@ -860,9 +860,23 @@ class AIConfigurationsPanel(QWidget):
 
     def _refresh_editor_versions(self, dialog: AIConfigurationDialog) -> None:
         dialog.set_cli_operation_busy(True)
+        dialog.form_status.setText(tr("正在刷新 Codex 版本目录…"))
+
+        def success(catalog: dict[str, Any]) -> None:
+            # 回填仍保留当前选择；成功或回退结果必须覆盖此前遗留的错误提示。
+            dialog.apply_runtime_catalog(catalog)
+            warning = str(catalog.get("warning") or "")
+            dialog.form_status.setText(
+                warning or (
+                    tr("已更新 Codex 版本目录（{count} 个版本）", count=len(catalog.get("versions") or []))
+                    if catalog.get("refreshed", True)
+                    else tr("版本目录刚刚更新，已使用最新缓存")
+                )
+            )
+
         self.page.run_async(
             lambda: self.service.get_codex_runtime_catalog(refresh=True),
-            success=dialog.apply_runtime_catalog,
+            success=success,
             failure=lambda message: dialog.form_status.setText(
                 tr("版本目录刷新失败：{message}", message=message)
             ),

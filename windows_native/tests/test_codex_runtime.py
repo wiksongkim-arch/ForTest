@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 import windows_native.codex_runtime as runtime_module
 
@@ -47,16 +48,32 @@ def _release_archive() -> bytes:
     return buffer.getvalue()
 
 
+def _refs_advertisement() -> bytes:
+    """模拟官方 Git 协议的完整标签广告，覆盖稳定版、预发布版与剥离引用。"""
+
+    lines = [b"# service=git-upload-pack\n", b"version 1\n"]
+    for version in ["0.147.0", "0.144.4", "0.145.0-alpha.1", "0.0.2504291921", "0.147.0^{}"]:
+        lines.append(b"a" * 40 + f" refs/tags/rust-v{version}\n".encode())
+    return b"".join(f"{len(line) + 4:04x}".encode() + line for line in lines) + b"0000"
+
+
 class FakeResponse:
     """提供 requests 响应所需的最小只读接口。"""
 
-    def __init__(self, *, payload=None, content: bytes = b"", url: str = ""):
+    def __init__(self, *, payload=None, content: bytes = b"", url: str = "", status=200, headers=None):
         self.payload = payload
         self.content = content
         self.url = url
+        self.status_code = status
+        self.headers = {"Content-Length": str(len(content)), **(headers or {})}
+        self.closed = False
 
     def raise_for_status(self) -> None:
-        return None
+        if self.status_code >= 400:
+            raise requests.HTTPError("private-network-detail", response=self)
+
+    def close(self) -> None:
+        self.closed = True
 
     def json(self):
         return self.payload
@@ -80,14 +97,10 @@ class FakeSession:
 
     def get(self, url: str, **_kwargs):
         self.calls.append(url)
-        if "matching-refs" in url:
+        if "/info/refs?" in url:
             return FakeResponse(
-                payload=[
-                    {"ref": "refs/tags/rust-v0.147.0"},
-                    {"ref": "refs/tags/rust-v0.144.4"},
-                    {"ref": "refs/tags/rust-v0.145.0-alpha.1"},
-                    {"ref": "refs/tags/rust-v0.0.2504291921"},
-                ],
+                content=_refs_advertisement(),
+                headers={"Content-Type": "application/x-git-upload-pack-advertisement"},
                 url=url,
             )
         if "/releases/tags/" in url:

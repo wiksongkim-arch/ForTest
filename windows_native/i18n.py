@@ -1385,6 +1385,8 @@ _EN_US.update(
 
 # Codex 官方完整包的安全校验错误与界面使用同一语言。
 _ZH_TW.update({
+    "Codex 官方发布包大小异常": "Codex 官方發布套件大小異常",
+    "Codex 发布包下载失败，请检查网络后重试": "Codex 發布套件下載失敗，請檢查網路後重試",
     "Codex 可执行文件大小异常": "Codex 可執行檔案大小異常",
     "Codex 发布包解压不完整": "Codex 發布套件解壓縮不完整",
     "Codex 发布包包含不安全的文件路径": "Codex 發布套件包含不安全的檔案路徑",
@@ -1393,12 +1395,44 @@ _ZH_TW.update({
     "Codex 发布包解压总量异常": "Codex 發布套件解壓縮總量異常",
 })
 _EN_US.update({
+    "Codex 官方发布包大小异常": "Invalid official Codex package size",
+    "Codex 发布包下载失败，请检查网络后重试": "Codex package download failed. Check your connection and try again.",
     "Codex 可执行文件大小异常": "Invalid Codex executable size",
     "Codex 发布包解压不完整": "Codex package extraction is incomplete",
     "Codex 发布包包含不安全的文件路径": "Codex package contains an unsafe file path",
     "Codex 发布包包含重复文件路径": "Codex package contains duplicate file paths",
     "Codex 发布包包含不支持的链接或文件类型": "Codex package contains an unsupported link or file type",
     "Codex 发布包解压总量异常": "Codex package exceeds extraction limits",
+})
+
+# 刷新结果需区分在线更新与本地回退，避免把旧缓存描述为最新在线结果。
+_ZH_TW.update({
+    "官方版本服务暂时受限，请稍后重试": "官方版本服務暫時受限，請稍後重試",
+    "暂时无法读取官方版本信息，请稍后重试": "暫時無法讀取官方版本資訊，請稍後重試",
+    "官方版本信息来源校验失败": "官方版本資訊來源驗證失敗",
+    "官方版本信息格式异常": "官方版本資訊格式異常",
+    "官方版本信息超过允许的大小": "官方版本資訊超過允許的大小",
+    "官方发布包摘要校验信息缺失或不一致": "官方發布套件摘要驗證資訊缺失或不一致",
+    "官方发布页中没有可用的 Windows x64 安装包": "官方發布頁中沒有可用的 Windows x64 安裝套件",
+    "正在刷新 Codex 版本目录…": "正在重新整理 Codex 版本目錄…",
+    "已更新 Codex 版本目录（{count} 个版本）": "已更新 Codex 版本目錄（{count} 個版本）",
+    "版本目录刚刚更新，已使用最新缓存": "版本目錄剛剛更新，已使用最新快取",
+    "暂时无法连接官方目录，已保留缓存和本地版本，请稍后重试": "暫時無法連線官方目錄，已保留快取和本機版本，請稍後重試",
+    "暂时无法连接官方目录，已显示内置和已安装版本，请稍后重试": "暫時無法連線官方目錄，已顯示內建和已安裝版本，請稍後重試",
+})
+_EN_US.update({
+    "官方版本服务暂时受限，请稍后重试": "The official version service is temporarily limited. Please try again later.",
+    "暂时无法读取官方版本信息，请稍后重试": "Official version information is temporarily unavailable. Please try again later.",
+    "官方版本信息来源校验失败": "Official version information source verification failed",
+    "官方版本信息格式异常": "Invalid official version information format",
+    "官方版本信息超过允许的大小": "Official version information exceeds the size limit",
+    "官方发布包摘要校验信息缺失或不一致": "Official package checksum information is missing or inconsistent",
+    "官方发布页中没有可用的 Windows x64 安装包": "No Windows x64 package is available on the official release page",
+    "正在刷新 Codex 版本目录…": "Refreshing the Codex version catalog…",
+    "已更新 Codex 版本目录（{count} 个版本）": "Codex version catalog updated ({count} versions)",
+    "版本目录刚刚更新，已使用最新缓存": "The version catalog was just updated. Using the latest cache.",
+    "暂时无法连接官方目录，已保留缓存和本地版本，请稍后重试": "Official catalog unavailable. Cached and local versions are retained. Please try again later.",
+    "暂时无法连接官方目录，已显示内置和已安装版本，请稍后重试": "Official catalog unavailable. Showing bundled and installed versions. Please try again later.",
 })
 
 _CATALOGS = {"zh_TW": _ZH_TW, "en_US": _EN_US}
