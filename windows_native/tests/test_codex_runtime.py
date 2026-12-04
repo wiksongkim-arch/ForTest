@@ -7,12 +7,16 @@ import importlib.metadata
 import io
 import json
 import os
+import stat
 import struct
+import tarfile
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+import windows_native.codex_runtime as runtime_module
 
 from windows_native.codex_runtime import (
     CODEX_CLI_ENV,
@@ -65,10 +69,14 @@ class FakeResponse:
 class FakeSession:
     """按 URL 返回固定目录、发布元数据和压缩包。"""
 
-    def __init__(self, archive: bytes, *, digest: str | None = None):
+    def __init__(self, archive: bytes, *, digest: str | None = None, package=False):
         self.archive = archive
         self.digest = digest or hashlib.sha256(archive).hexdigest()
         self.calls: list[str] = []
+        self.asset_name = (
+            "codex-package-x86_64-pc-windows-msvc.tar.gz"
+            if package else "codex-x86_64-pc-windows-msvc.exe.zip"
+        )
 
     def get(self, url: str, **_kwargs):
         self.calls.append(url)
@@ -87,10 +95,10 @@ class FakeSession:
                 payload={
                     "assets": [
                         {
-                            "name": "codex-x86_64-pc-windows-msvc.exe.zip",
+                            "name": self.asset_name,
                             "browser_download_url": (
                                 "https://github.com/openai/codex/releases/download/"
-                                "rust-v0.147.0/codex-x86_64-pc-windows-msvc.exe.zip"
+                                f"rust-v0.147.0/{self.asset_name}"
                             ),
                             "digest": f"sha256:{self.digest}",
                             "size": len(self.archive),
@@ -159,12 +167,16 @@ def test_install_verifies_package_and_switches_single_runtime(tmp_path: Path):
 
     catalog = manager.install_and_switch("0.147.0")
 
-    installed = tmp_path / "runtimes" / "codex" / "packages" / "0.147.0" / "codex.exe"
+    installed = (
+        tmp_path / "runtimes" / "codex" / "packages" / "0.147.0"
+        / "codex-x86_64-pc-windows-msvc.exe"
+    )
     state = json.loads(
         (tmp_path / "data" / "codex-runtimes.json").read_text(encoding="utf-8")
     )
     assert installed.is_file()
     assert installed.read_bytes() == _x64_executable()
+    assert (installed.parent / "codex-command-runner.exe").read_bytes() == b"command-runner"
     assert state == {"schema_version": 2, "selected": "0.147.0"}
     assert Path(catalog["status"]["runtime"]["path"]) == installed
     assert Path(catalog["status"]["cli"]["path"]) == installed
@@ -276,3 +288,155 @@ def test_refresh_detects_external_runtime_without_recursive_scan(tmp_path: Path)
     assert local == [
         {"version": "0.142.3", "paths": [str(external.resolve())]}
     ]
+
+
+def _package_bytes(archive_format: str, entries: dict[str, bytes]) -> bytes:
+    """用小型真实压缩包覆盖两种官方布局，不依赖网络。"""
+
+    buffer = io.BytesIO()
+    if archive_format == "zip":
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, content in entries.items():
+                member = zipfile.ZipInfo(name)
+                # Windows ZipInfo 会规范化反斜杠；保留原始名称才能模拟恶意归档。
+                member.filename = name
+                member.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(member, content)
+    else:
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            for name, content in entries.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+    return buffer.getvalue()
+
+
+def test_official_sized_executable_above_old_limit_installs(tmp_path: Path):
+    """复现官方 0.169.1 的 365 MiB 主程序，分块构造以避免大内存分配。"""
+
+    archive_path = tmp_path / "official-sized.zip"
+    size = 382_647_088
+    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        with archive.open("codex-x86_64-pc-windows-msvc.exe", "w") as target:
+            header = _x64_executable()
+            target.write(header)
+            remaining = size - len(header)
+            block = bytes(1024 * 1024)
+            while remaining:
+                chunk = block[:min(remaining, len(block))]
+                target.write(chunk)
+                remaining -= len(chunk)
+    manager = CodexRuntimeManager(
+        tmp_path / "runtime", session=FakeSession(archive_path.read_bytes()),
+        runner=_runner, bundled_path_factory=lambda: None,
+        external_paths_factory=lambda _kind: [],
+    )
+
+    catalog = manager.install_and_switch("0.147.0")
+
+    assert Path(catalog["status"]["runtime"]["path"]).stat().st_size == size
+    assert catalog["status"]["runtime"]["selection"] == "0.147.0"
+
+
+def test_complete_tar_package_retains_layout_and_reuses_install(tmp_path: Path):
+    entries = {
+        "bin/codex.exe": _x64_executable(),
+        "bin/codex-exec-server.exe": b"exec-server",
+        "codex-resources/codex-command-runner.exe": b"runner",
+        "codex-path/rg.exe": b"search",
+        "codex-package.json": b'{"entrypoint":"bin/codex.exe"}',
+    }
+    session = FakeSession(_package_bytes("tar.gz", entries), package=True)
+    manager = CodexRuntimeManager(
+        tmp_path, session=session, runner=_runner,
+        bundled_path_factory=lambda: None, external_paths_factory=lambda _kind: [],
+    )
+
+    catalog = manager.install_and_switch("0.147.0")
+    package = tmp_path / "runtimes/codex/packages/0.147.0"
+    assert manager.path_for_selection("0.147.0") == (package / "bin/codex.exe").resolve()
+    assert catalog["status"]["installed_versions"] == ["0.147.0"]
+    for relative, content in entries.items():
+        assert (package / relative).read_bytes() == content
+    count = len(session.calls)
+    manager.ensure_available("0.147.0")
+    assert len(session.calls) == count
+    # 重启后从新布局恢复同一入口，CLI 与 SDK 的选择保持一致。
+    manager.apply_selected()
+    assert Path(os.environ[CODEX_SDK_ENV]) == (package / "bin/codex.exe").resolve()
+
+
+@pytest.mark.parametrize("archive_format", ["zip", "tar.gz"])
+@pytest.mark.parametrize("bad_name", ["../escape.exe", "/escape.exe", "C:/escape.exe", "a\\escape.exe", "a/file:stream", "NUL", "a. /file"])
+def test_unsafe_package_paths_never_write_outside_stage(tmp_path, archive_format, bad_name):
+    payload = _package_bytes(archive_format, {
+        "bin/codex.exe": _x64_executable(), bad_name: b"untrusted",
+    })
+    archive_path = tmp_path / "download"
+    archive_path.write_bytes(payload)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+
+    with pytest.raises(CodexRuntimeError, match="不安全"):
+        CodexRuntimeManager._extract_package(archive_path, stage, archive_format)
+
+    assert list(stage.iterdir()) == []
+    assert not (tmp_path / "escape.exe").exists()
+
+
+@pytest.mark.parametrize("archive_format", ["zip", "tar.gz"])
+def test_package_links_are_rejected(tmp_path, archive_format):
+    buffer = io.BytesIO()
+    if archive_format == "zip":
+        with zipfile.ZipFile(buffer, "w") as archive:
+            link = zipfile.ZipInfo("linked.exe")
+            link.create_system = 3
+            link.external_attr = (stat.S_IFLNK | 0o777) << 16
+            archive.writestr(link, "../outside")
+    else:
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            link = tarfile.TarInfo("linked.exe")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../outside"
+            archive.addfile(link)
+    path = tmp_path / "download"
+    path.write_bytes(buffer.getvalue())
+    with pytest.raises(CodexRuntimeError, match="链接"):
+        CodexRuntimeManager._extract_package(path, tmp_path / "stage", archive_format)
+
+
+@pytest.mark.parametrize("archive_format", ["zip", "tar.gz"])
+@pytest.mark.parametrize("limit", ["member", "total", "count"])
+def test_package_limits_preserve_previous_selection(tmp_path, monkeypatch, archive_format, limit):
+    """超限包不能成为活动版本，也不能留下半安装目录。"""
+
+    monkeypatch.setattr(runtime_module, {
+        "member": "_MAX_EXECUTABLE_BYTES", "total": "_MAX_PACKAGE_BYTES",
+        "count": "_MAX_PACKAGE_MEMBERS",
+    }[limit], 128 if limit == "member" else (513 if limit == "total" else 1))
+    payload = _package_bytes(archive_format, {
+        "bin/codex.exe": _x64_executable(), "helper.exe": b"helper",
+    })
+    bundled = tmp_path / "bundled.exe"
+    bundled.write_bytes(_x64_executable())
+    manager = CodexRuntimeManager(
+        tmp_path, session=FakeSession(payload, package=archive_format == "tar.gz"),
+        runner=_runner, bundled_path_factory=lambda: bundled,
+        external_paths_factory=lambda _kind: [],
+    )
+    previous = manager.status()["runtime"]
+    with pytest.raises(CodexRuntimeError, match="大小异常|解压总量异常"):
+        manager.install_and_switch("0.147.0")
+    assert manager.status()["runtime"] == previous
+    assert Path(os.environ[CODEX_CLI_ENV]) == bundled
+    assert not manager.state_path.exists()
+    assert list(manager.package_root.iterdir()) == []
+    assert not list(manager.runtime_root.glob(".0.147.0-*"))
+
+
+def test_streamed_extraction_rejects_incorrect_declared_size(tmp_path):
+    """解压流比声明更长或更短都必须失败。"""
+
+    for content in (b"a", b"abc"):
+        with pytest.raises(CodexRuntimeError, match="大小异常|解压不完整"):
+            CodexRuntimeManager._copy_member(io.BytesIO(content), tmp_path / "out", 2)

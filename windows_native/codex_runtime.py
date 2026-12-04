@@ -9,20 +9,25 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import ntpath
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from urllib.parse import urlparse
 
 import requests
+
+from windows_native.i18n import tr
 
 
 CODEX_CLI_ENV = "FORTEST_CODEX_CLI_BIN"
@@ -33,12 +38,17 @@ _STATE_SCHEMA = 2
 _CATALOG_MAX_AGE_SECONDS = 6 * 60 * 60
 _EXTERNAL_CACHE_MAX_AGE_SECONDS = 5 * 60
 _MAX_DOWNLOAD_BYTES = 350 * 1024 * 1024
-_MAX_EXECUTABLE_BYTES = 350 * 1024 * 1024
+# 压缩包与解压体积分别设限：官方 0.169.1 主程序已超过旧的 350 MiB。
+_MAX_EXECUTABLE_BYTES = 512 * 1024 * 1024
+_MAX_PACKAGE_BYTES = 1024 * 1024 * 1024
+_MAX_PACKAGE_MEMBERS = 2048
 _VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _TAG_PATTERN = re.compile(r"^refs/tags/rust-v(\d+\.\d+\.\d+)$")
 _VERSION_OUTPUT_PATTERN = re.compile(r"\b(\d+\.\d+\.\d+)\b")
 _ASSET_NAME = "codex-x86_64-pc-windows-msvc.exe.zip"
+_PACKAGE_ASSET_NAME = "codex-package-x86_64-pc-windows-msvc.tar.gz"
 _ARCHIVE_EXECUTABLE_NAME = _ASSET_NAME.removesuffix(".zip").casefold()
+_ENTRYPOINTS = ("codex.exe", _ARCHIVE_EXECUTABLE_NAME, "bin/codex.exe")
 _GITHUB_API = "https://api.github.com/repos/openai/codex"
 _ALLOWED_DOWNLOAD_HOSTS = {
     "github.com",
@@ -183,7 +193,13 @@ class CodexRuntimeManager:
 
     def _managed_path(self, version: str) -> Path:
         normalized = _normalize_version(version)
-        return (self.package_root / normalized / "codex.exe").resolve()
+        package = self.package_root / normalized
+        # 兼容已安装的旧布局，同时保留官方新包的目录和 manifest 入口。
+        for relative in _ENTRYPOINTS:
+            path = package / relative
+            if path.is_file():
+                return path.resolve()
+        return (package / "codex.exe").resolve()
 
     def _selection_path(self, selected: str) -> Path | None:
         if selected == "bundled":
@@ -210,7 +226,7 @@ class CodexRuntimeManager:
             for child in self.package_root.iterdir()
             if child.is_dir()
             and _VERSION_PATTERN.fullmatch(child.name)
-            and (child / "codex.exe").is_file()
+            and self._managed_path(child.name).is_file()
         ]
         return sorted(versions, key=_version_key, reverse=True)
 
@@ -485,8 +501,15 @@ class CodexRuntimeManager:
         payload = self._request_json(f"{_GITHUB_API}/releases/tags/rust-v{version}")
         if not isinstance(payload, dict):
             raise CodexRuntimeError(f"Codex {version} 的官方发布信息格式异常")
-        for asset in payload.get("assets") or []:
-            if not isinstance(asset, dict) or asset.get("name") != _ASSET_NAME:
+        assets = {
+            asset.get("name"): asset
+            for asset in payload.get("assets") or []
+            if isinstance(asset, dict)
+        }
+        # 官方新版不再提供旧名称 ZIP；优先完整包，旧版本仍使用原 ZIP。
+        for name in (_PACKAGE_ASSET_NAME, _ASSET_NAME):
+            asset = assets.get(name)
+            if asset is None:
                 continue
             url = str(asset.get("browser_download_url") or "")
             digest = str(asset.get("digest") or "")
@@ -498,6 +521,7 @@ class CodexRuntimeManager:
                 "url": url,
                 "sha256": digest.split(":", 1)[1].lower(),
                 "size": int(asset.get("size") or 0),
+                "format": "tar.gz" if name == _PACKAGE_ASSET_NAME else "zip",
             }
         raise CodexRuntimeError(f"Codex {version} 没有 Windows x64 官方发布包")
 
@@ -542,27 +566,99 @@ class CodexRuntimeManager:
             raise CodexRuntimeError("Codex 发布包 SHA-256 校验失败")
 
     @staticmethod
-    def _extract_executable(archive_path: Path, destination: Path) -> None:
+    def _package_member_path(name: str) -> Path:
+        """只接受可移植的相对路径，防止 Windows ADS、路径穿越及名称别名。"""
+
+        parts = PurePosixPath(name).parts
+        if (
+            not parts
+            or "\\" in name
+            or any(character in name for character in ':*?"<>|')
+            or any(ord(character) < 32 for character in name)
+            or PurePosixPath(name).is_absolute()
+            or any(
+                part in {".", ".."}
+                or part.endswith((".", " "))
+                or ntpath.isreserved(part)
+                for part in parts
+            )
+        ):
+            raise CodexRuntimeError(tr("Codex 发布包包含不安全的文件路径"))
+        return Path(*parts)
+
+    @staticmethod
+    def _copy_member(source: Any, destination: Path, expected_size: int) -> None:
+        """逐块核对实际解压量，不能只相信压缩目录声明的文件大小。"""
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        written = 0
+        with destination.open("wb") as target:
+            while chunk := source.read(1024 * 1024):
+                written += len(chunk)
+                if written > expected_size or written > _MAX_EXECUTABLE_BYTES:
+                    raise CodexRuntimeError(tr("Codex 可执行文件大小异常"))
+                target.write(chunk)
+        if written != expected_size:
+            raise CodexRuntimeError(tr("Codex 发布包解压不完整"))
+
+    @classmethod
+    def _extract_package(
+        cls, archive_path: Path, destination: Path, archive_format: str
+    ) -> Path:
+        """保留官方辅助程序和资源目录；不使用会隐式跟随链接的 extractall。"""
+
         try:
-            with zipfile.ZipFile(archive_path) as archive:
-                # 新版官方包同时携带命令运行器和沙箱安装器；只提取资产名对应的主程序。
-                members = [
-                    item
-                    for item in archive.infolist()
-                    if not item.is_dir()
-                    and Path(item.filename).name.casefold()
-                    == _ARCHIVE_EXECUTABLE_NAME
+            is_zip = archive_format == "zip"
+            with (
+                zipfile.ZipFile(archive_path)
+                if is_zip
+                else tarfile.open(archive_path, "r:gz")
+            ) as archive:
+                members = archive.infolist() if is_zip else archive.getmembers()
+                if len(members) > _MAX_PACKAGE_MEMBERS:
+                    raise CodexRuntimeError(tr("Codex 发布包解压总量异常"))
+                files = []
+                seen: set[str] = set()
+                total = 0
+                for member in members:
+                    relative = cls._package_member_path(
+                        member.orig_filename if is_zip else member.name
+                    )
+                    marker = relative.as_posix().casefold()
+                    if marker in seen:
+                        raise CodexRuntimeError(tr("Codex 发布包包含重复文件路径"))
+                    seen.add(marker)
+                    if (
+                        stat.S_ISLNK(member.external_attr >> 16)
+                        if is_zip
+                        else not (member.isfile() or member.isdir())
+                    ):
+                        raise CodexRuntimeError(tr("Codex 发布包包含不支持的链接或文件类型"))
+                    is_directory = member.is_dir() if is_zip else member.isdir()
+                    if is_directory:
+                        continue
+                    size = member.file_size if is_zip else member.size
+                    if size < 0 or size > _MAX_EXECUTABLE_BYTES:
+                        raise CodexRuntimeError(tr("Codex 可执行文件大小异常"))
+                    total += size
+                    if total > _MAX_PACKAGE_BYTES:
+                        raise CodexRuntimeError(tr("Codex 发布包解压总量异常"))
+                    files.append((member, relative, size))
+                entrypoints = [
+                    relative
+                    for _member, relative, size in files
+                    if relative.as_posix().casefold() in _ENTRYPOINTS and size > 0
                 ]
-                if len(members) != 1:
+                if len(entrypoints) != 1:
                     raise CodexRuntimeError("Codex 发布包中的可执行文件数量异常")
-                member = members[0]
-                if member.file_size <= 0 or member.file_size > _MAX_EXECUTABLE_BYTES:
-                    raise CodexRuntimeError("Codex 可执行文件大小异常")
-                with archive.open(member) as source, destination.open("wb") as target:
-                    shutil.copyfileobj(source, target, length=1024 * 1024)
+                for member, relative, size in files:
+                    source = archive.open(member) if is_zip else archive.extractfile(member)
+                    with source:
+                        cls._copy_member(source, destination / relative, size)
+                return destination / entrypoints[0]
         except CodexRuntimeError:
             raise
-        except (OSError, zipfile.BadZipFile) as exc:
+        except (OSError, EOFError, ValueError, zipfile.BadZipFile, tarfile.TarError) as exc:
             raise CodexRuntimeError(f"Codex 发布包解压失败：{exc}") from None
 
     @staticmethod
@@ -626,8 +722,8 @@ class CodexRuntimeManager:
                 self._probe(target, kind="sdk", expected_version=version)
                 return target
             except CodexRuntimeError:
-                package = target.parent.resolve()
-                expected = (self.package_root.resolve() / version).resolve()
+                package = (self.package_root / version).resolve()
+                expected = self.package_root.resolve() / version
                 if package != expected:
                     raise CodexRuntimeError("拒绝清理未通过路径校验的 Codex 运行时")
                 shutil.rmtree(package)
@@ -637,19 +733,19 @@ class CodexRuntimeManager:
             tempfile.mkdtemp(prefix=f".{version}-", dir=str(self.runtime_root))
         )
         archive_path = temporary_root / "codex.zip"
-        executable_path = temporary_root / "codex.exe"
         try:
             asset = self._release_asset(version)
             self._download_asset(asset, archive_path)
-            self._extract_executable(archive_path, executable_path)
+            staged_package = temporary_root / "package"
+            staged_package.mkdir()
+            executable_path = self._extract_package(
+                archive_path, staged_package, str(asset["format"])
+            )
             self._validate_x64_executable(executable_path)
             # 安装阶段同时验证两种入口，确保唯一二进制可供两种协议共用。
             self._probe(executable_path, kind="cli", expected_version=version)
             self._probe(executable_path, kind="sdk", expected_version=version)
             package = self.package_root / version
-            staged_package = temporary_root / "package"
-            staged_package.mkdir()
-            os.replace(executable_path, staged_package / "codex.exe")
             _atomic_write_json(
                 staged_package / "runtime.json",
                 {
@@ -661,7 +757,7 @@ class CodexRuntimeManager:
                 },
             )
             os.replace(staged_package, package)
-            return (package / "codex.exe").resolve()
+            return self._managed_path(version)
         except FileExistsError:
             if target.is_file():
                 return target

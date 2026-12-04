@@ -1383,6 +1383,24 @@ _EN_US.update(
     }
 )
 
+# Codex 官方完整包的安全校验错误与界面使用同一语言。
+_ZH_TW.update({
+    "Codex 可执行文件大小异常": "Codex 可執行檔案大小異常",
+    "Codex 发布包解压不完整": "Codex 發布套件解壓縮不完整",
+    "Codex 发布包包含不安全的文件路径": "Codex 發布套件包含不安全的檔案路徑",
+    "Codex 发布包包含重复文件路径": "Codex 發布套件包含重複檔案路徑",
+    "Codex 发布包包含不支持的链接或文件类型": "Codex 發布套件包含不支援的連結或檔案類型",
+    "Codex 发布包解压总量异常": "Codex 發布套件解壓縮總量異常",
+})
+_EN_US.update({
+    "Codex 可执行文件大小异常": "Invalid Codex executable size",
+    "Codex 发布包解压不完整": "Codex package extraction is incomplete",
+    "Codex 发布包包含不安全的文件路径": "Codex package contains an unsafe file path",
+    "Codex 发布包包含重复文件路径": "Codex package contains duplicate file paths",
+    "Codex 发布包包含不支持的链接或文件类型": "Codex package contains an unsupported link or file type",
+    "Codex 发布包解压总量异常": "Codex package exceeds extraction limits",
+})
+
 _CATALOGS = {"zh_TW": _ZH_TW, "en_US": _EN_US}
 
 _TRADITIONAL_TABLE = str.maketrans(
