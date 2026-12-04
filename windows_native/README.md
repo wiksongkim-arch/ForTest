@@ -6,8 +6,8 @@ FastAPI、Uvicorn、Streamlit、WebView，也不监听本地端口。
 
 ## 当前版本
 
-- 版本号：`0.2.16`
-- 后续每次发布固定在前一版本基础上递增 `0.0.1`，例如 `0.2.14`、`0.2.15`、`0.2.16`
+- 版本号：`0.2.17`
+- 后续每次发布固定在前一版本基础上递增 `0.0.1`，例如 `0.2.15`、`0.2.16`、`0.2.17`
 - 外观模式：跟随系统、浅色、深色
 - 任务模式：持久化任务列表与可配置的并行执行队列
 - 本地需求：支持 Markdown、TXT、DOCX、PDF、XLSX，并与在线文档共用生成流程
@@ -17,7 +17,7 @@ FastAPI、Uvicorn、Streamlit、WebView，也不监听本地端口。
   本地任务和首屏快照全部预热并注入完成后才显示主界面
 - 控件体验：定时范围统一显示为 `yyyy-MM-dd HH:mm`，全局下拉框按文案自适应并使用
   统一的浅色/深色交互样式
-- Codex 运行时：CLI 与 SDK app-server 独立查看、下载、校验和切换版本
+- Codex 运行时：CLI 与 SDK app-server 共用同一版本；支持官方 ZIP 与完整 TAR.GZ 包的下载、校验和切换
 
 ## 架构
 
@@ -47,7 +47,7 @@ FastAPI、Uvicorn、Streamlit、WebView，也不监听本地端口。
 最终安装包位于：
 
 ```text
-windows_native\dist\installer\ForTest-Windows-x64-Setup-0.2.16.exe
+windows_native\dist\installer\ForTest-Windows-x64-Setup-0.2.17.exe
 ```
 
 构建生成的诊断、隐私审计和安装日志保存在本机 `windows_native/.build/`。

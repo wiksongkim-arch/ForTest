@@ -12,14 +12,12 @@ ForTest is a Windows desktop tool developed with the assistance of Codex for sof
 
 The current release is a fully native Windows x64 desktop application. It does not depend on a browser interface and does not start Streamlit, FastAPI, or a local web service. It contains **Jenkins Quick Deploy**, **Test Case Generation**, and a default-off **EIM Monitoring internal-preview module**.
 
-## v0.2.16 Highlights
+## v0.2.17 Highlights
 
-- The default-off EIM Monitoring internal preview uses an isolated DWS v1.0.60 runtime to archive DingTalk text, media, quoted-message, and Reaction events idempotently to Docs, Sheets, or AI Tables. It includes a task workbench, immutable versions, disconnect reconciliation, logs, a recycle bin, and optional AI enrichment.
-- Quick Deploy now offers Save Only and Create & Deploy. Redeploying appends a new execution run to the original task, preserving its task ID and distinguishable run history.
-- Test Case Generation accepts multiple requirement links, one per line, in a wider scrollable editor. The full batch is validated before tasks are created and started in input order.
-- Appearance is now the second tab under Settings, immediately after AI Settings, which keeps the sidebar focused.
-- Other Settings now provides automatic GitHub Release checks, Check for Updates, and Update Now. Before an installer starts, ForTest validates the source host, file size, SHA-256, and Windows x64 PE architecture.
-- Desktop lifecycle diagnostics now record exit reasons from the tray, windows, Windows sessions, and update installation. A 30-second heartbeat and previous-unclean-run marker help investigate unattended exits, with exception details redacted before logging.
+- Fixed the incorrect executable-size error when switching to newer Codex CLI versions in the Add/Edit AI Configuration dialog.
+- Supports official ZIP and complete TAR.GZ packages while preserving the execution server, command runner, and resources, so CLI and SDK tasks use the same selected version.
+- Retains official SHA-256, size, and x64 checks, and adds extraction limits plus unsafe-path, link, and duplicate-file rejection. Failed installations keep the previous selection.
+- Optimized legacy cleanup to inspect command lines and parent processes only for matching old services, avoiding startup timeouts on systems with many background processes.
 
 ## Core Capabilities
 
@@ -80,7 +78,7 @@ This roadmap describes the current direction of exploration and is not a commitm
 
 ### Installation and First Use
 
-1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest) and download `ForTest-Windows-x64-Setup-0.2.16.exe`.
+1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest) and download `ForTest-Windows-x64-Setup-0.2.17.exe`.
 2. Compare the file against the SHA-256 value on the Release page, then run the installer. ForTest installs to the current user's directory by default and does not require administrator privileges.
 3. Start ForTest and complete the required setup shown on the home screen:
    - Quick Deploy: enter the Jenkins URL, username, and API Token, then test the connection.
@@ -113,6 +111,8 @@ Each processing stage can use its own model, prompt version, and test case compo
 Manage model configurations, Codex CLI sources and versions, models, and reasoning parameters in one place, with individual connection checks.
 
 ![ForTest AI and Codex CLI settings interface](png/4en.png)
+
+![ForTest Codex CLI version selection dialog](png/8en.png)
 
 ### EIM Monitoring
 

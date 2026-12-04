@@ -6,7 +6,7 @@ on:
       tag:
         description: Existing version tag to publish
         required: true
-        default: v0.2.16
+        default: v0.2.17
         type: string
 
 # 发布流程仅在发布步骤使用 GitHub 短期令牌，不保存长期凭据。
@@ -144,12 +144,12 @@ jobs:
 
           ## Highlights
 
-          - A default-off EIM Monitoring internal preview can archive DingTalk text, media, quoted-message, and Reaction events to Docs, Sheets, or AI Tables through isolated DWS v1.0.60 connections, immutable task versions, idempotent delivery, disconnect reconciliation, and optional budgeted AI steps.
-          - Quick Deploy now redeploys the same task while retaining per-run history, and iteration deployments can be saved without starting.
-          - Test Case Generation accepts multiple links, one per line, and creates and starts tasks in input order.
-          - Appearance is now a Settings tab immediately after AI Settings.
-          - Other settings now provide configurable GitHub Release checks and an explicit Update Now action with download verification.
-          - Desktop lifecycle diagnostics record tray/window/session/update exit paths, redacted faults, a 30-second heartbeat, and prior unclean shutdowns for unattended-exit investigation.
+          - Fixed the incorrect executable-size error when selecting a newer Codex CLI version in Add/Edit AI Configuration.
+          - Supports official legacy ZIP and complete TAR.GZ packages, preserving execution servers, command runners, manifests, and resources.
+          - Retains official SHA-256, size, x64 PE, version, exec, and app-server checks; adds bounded extraction and unsafe-path, link, and duplicate-file rejection.
+          - Failed installations retain the previous runtime selection; CLI and SDK continue to share one selected version.
+          - Legacy cleanup now reads command lines and parent process IDs only for matching old services, preventing startup timeouts on busy Windows systems.
+          - Includes Simplified Chinese, Traditional Chinese, and English messages for new package validation errors.
 
           ## Assets
 
