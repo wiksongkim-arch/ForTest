@@ -35,6 +35,7 @@ from backend.settings.secrets import SecretStore, mask_secret
 from backend.settings.store import SettingsRepository
 from backend.settings.store import LEGACY_AI_CONFIGURATION_IDS
 from backend.security.redaction import redact_text
+from backend.security.url_validation import validate_ai_base_url
 
 
 SECRET_ENV = {
@@ -48,6 +49,9 @@ SECRET_ENV = {
     "codex_api_key": ("CODEX_API_KEY",),
 }
 
+# 旧版固定密钥保留供回退使用。显式清除后用用户禁止输入的掩码标识阻断
+# 旧密钥回填，避免更换地址并重启时又将旧密钥发送给新的服务。
+_CLEARED_LEGACY_KEY = "•cleared"
 _LEGACY_CONFIGURATION_SECRETS = {
     LEGACY_AI_CONFIGURATION_IDS["codex"]: "codex_api_key",
     LEGACY_AI_CONFIGURATION_IDS["minimax"]: "minimax_api_key",
@@ -572,12 +576,29 @@ class SettingsService:
         saved = self._read_saved_secret(
             ai_configuration_secret_name(configuration_id)
         )
+        if saved == _CLEARED_LEGACY_KEY:
+            return None, "missing"
         if saved:
             return saved, "saved"
         legacy_name = _LEGACY_CONFIGURATION_SECRETS.get(configuration_id)
         if legacy_name:
             return self._get_secret_unlocked(legacy_name)
         return None, "missing"
+
+    def ai_key_for_catalog(self, draft: AIConfiguration) -> str | None:
+        """只读取当前配置的密钥，核对端点和取值须在同一把锁内完成。"""
+
+        with self._update_lock:
+            saved = self._configuration_by_id(self._load_repository(), draft.id)
+            if saved.deleted_at is not None:
+                raise SettingsValidationError("AI 配置不存在或已进入回收站")
+            if (saved.provider, saved.protocol, saved.base_url) != (
+                draft.provider, draft.protocol, draft.base_url
+            ):
+                raise SettingsValidationError(
+                    "修改 AI 提供商或接口地址时必须重新输入 API Key"
+                )
+            return self._get_ai_configuration_secret_unlocked(saved.id)[0]
 
     def migrate_legacy_ai_secrets(self) -> None:
         """幂等复制旧固定密钥到配置级密钥；成功前绝不删除旧键。"""
@@ -662,6 +683,11 @@ class SettingsService:
         """原子新增/编辑配置，并在失败时恢复原密钥。"""
 
         candidate = AIConfiguration.model_validate(configuration.model_dump())
+        if candidate.requires_api_key():
+            try:
+                validate_ai_base_url(candidate.base_url)
+            except ValueError as exc:
+                raise SettingsValidationError(str(exc)) from None
         normalized_key = api_key.strip() if api_key is not None else ""
         if "•" in normalized_key:
             raise SettingsValidationError("不能把掩码值保存为密钥")
@@ -709,20 +735,14 @@ class SettingsService:
             previous_secret = self._read_saved_secret(secret_name)
             bound_secret = self._get_ai_configuration_secret_unlocked(prepared.id)[0]
             if (
-                existing is not None
-                and bound_secret
+                bound_secret
                 and not normalized_key
                 and not clear_api_key
                 and prepared.requires_api_key()
                 and (
-                    existing.provider,
-                    existing.protocol,
-                    existing.base_url,
-                )
-                != (
-                    prepared.provider,
-                    prepared.protocol,
-                    prepared.base_url,
+                    existing is None
+                    or (existing.provider, existing.protocol, existing.base_url)
+                    != (prepared.provider, prepared.protocol, prepared.base_url)
                 )
             ):
                 # 凭据只绑定原厂商和原端点，地址变化时必须由用户重新确认密钥。
@@ -733,6 +753,11 @@ class SettingsService:
             try:
                 if normalized_key:
                     self.secrets.set(secret_name, normalized_key)
+                elif (
+                    clear_api_key and prepared.id in _LEGACY_CONFIGURATION_SECRETS
+                    and prepared.requires_api_key()
+                ):
+                    self.secrets.set(secret_name, _CLEARED_LEGACY_KEY)
                 elif clear_api_key:
                     self.secrets.delete(secret_name)
                 return self.repository.save(prospective)

@@ -1,4 +1,4 @@
-"""Credential-safe validation for DingTalk MCP endpoint URLs."""
+"""钉钉 MCP 与云模型端点的凭据安全校验。"""
 
 from __future__ import annotations
 
@@ -15,6 +15,27 @@ _ENCODED_CONTROL = re.compile(
 
 class MCPURLValidationError(ValueError):
     """An MCP URL failed validation; its message never contains the URL."""
+
+
+def validate_ai_base_url(value: str) -> str:
+    """AI 地址会以明文持久化，不允许在其中夹带查询串、片段或用户信息。
+
+    仅在编辑、查询和保存时调用，已有配置仍可加载并由用户修正。
+    """
+
+    url = value.strip()
+    try:
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme != "https" or not parsed.hostname or parsed.port == 0
+            or parsed.username is not None or parsed.password is not None
+            or any(c in url for c in ("?", "#", "\\"))
+            or not url.isprintable() or any(c.isspace() for c in url)
+        ):
+            raise ValueError
+    except ValueError:
+        raise ValueError("请填写不含凭据、查询参数和片段的 HTTPS API 地址") from None
+    return url.rstrip("/")
 
 
 def normalize_https_mcp_url(value: object) -> str:

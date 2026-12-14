@@ -82,8 +82,8 @@ class ProviderSpec:
         }
 
 
-# 默认值按 2026-08-10 各厂商官方文档整理；模型 ID 可在配置弹窗中修改，
-# 在线目录检测成功时以账号实际可见列表为准。
+# 这里只提供首次填写时的建议值。实际可用 ID 随账号和时间变化，刷新目录时
+# 以当前端点的响应为准，不能用新默认值悄悄改写已保存的配置。
 PROVIDER_SPECS = (
     ProviderSpec(
         AIConfigurationProvider.codex,
@@ -116,7 +116,7 @@ PROVIDER_SPECS = (
         "Claude",
         AIProtocol.anthropic,
         "https://api.anthropic.com",
-        "claude-sonnet-5",
+        "claude-sonnet-5-5",
         True,
         documentation_url="https://platform.claude.com/docs/en/about-claude/models/overview",
     ),
@@ -134,7 +134,7 @@ PROVIDER_SPECS = (
         "Gemini",
         AIProtocol.gemini,
         "https://generativelanguage.googleapis.com/v1beta",
-        "gemini-3.6-flash",
+        "gemini-3.8-flash",
         True,
         documentation_url="https://ai.google.dev/gemini-api/docs/models",
     ),
@@ -143,7 +143,7 @@ PROVIDER_SPECS = (
         "MiniMax",
         AIProtocol.openai_compatible,
         "https://api.minimaxi.com/v1",
-        "MiniMax-M2.7",
+        "MiniMax-M3.1-Flash",
         True,
         documentation_url="https://platform.minimax.io/docs/guides/models-intro",
     ),
@@ -161,13 +161,13 @@ PROVIDER_SPECS = (
         "DeepSeek",
         AIProtocol.openai_compatible,
         "https://api.deepseek.com",
-        "deepseek-v4-flash",
+        "deepseek-flash",
         False,
         response_format_mode=ResponseFormatMode.json_object,
         documentation_url="https://api-docs.deepseek.com/",
         capability_rules=(
             ModelCapabilityRule(
-                model_prefixes=("deepseek-v4-",),
+                model_prefixes=("deepseek-flash", "deepseek-v4-"),
                 reasoning_efforts=("high", "max"),
                 default_reasoning_effort="high",
             ),

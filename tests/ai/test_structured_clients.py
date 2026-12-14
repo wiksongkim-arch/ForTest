@@ -8,7 +8,10 @@ from unittest.mock import Mock
 import pytest
 
 from backend.ai.base import ProviderUnavailableError
-from backend.ai.configuration_health import test_cloud_configuration as run_health_test
+from backend.ai.configuration_health import (
+    fetch_cloud_catalog,
+    test_cloud_configuration as run_health_test,
+)
 from backend.ai.structured_clients import (
     AnthropicStructuredClient,
     GeminiStructuredClient,
@@ -155,6 +158,66 @@ def test_configuration_health_uses_provider_native_model_catalog(
     assert call.args[0] == endpoint
     assert call.kwargs["headers"][credential_header] == "health-secret"
     assert call.kwargs["allow_redirects"] is False
+
+
+@pytest.mark.parametrize(
+    ("provider", "first", "second", "cursor"),
+    [
+        (
+            AIConfigurationProvider.claude,
+            {"data": [{"id": "old", "lifecycle": "retired"}, {"id": "first"}],
+             "has_more": True, "last_id": "first"},
+            {"data": [{"id": "first"}, {"id": "second"}]},
+            {"after_id": "first"},
+        ),
+        (
+            AIConfigurationProvider.gemini,
+            {"models": [{"name": "models/embed", "supportedGenerationMethods": ["embedContent"]},
+                        {"name": "models/first"}], "nextPageToken": "next"},
+            {"models": [{"name": "models/first"}, {"name": "models/second"}]},
+            {"pageToken": "next"},
+        ),
+    ],
+)
+def test_catalog_can_replace_missing_model_and_follows_only_native_cursors(
+    provider, first, second, cursor
+):
+    """刷新与检测使用同一目录，旧型号失效不应阻止用户选新型号。"""
+
+    session = Mock()
+    config = _configuration(provider)
+    session.get.side_effect = [_response(first), _response(second)] * 2
+    catalog = fetch_cloud_catalog(config, "temporary", session=session)
+    assert catalog.ok and catalog.models == ("first", "second")
+    call1, call2 = session.get.call_args_list
+    assert call1.args == call2.args
+    assert call2.kwargs["params"] == cursor
+    assert call2.kwargs["allow_redirects"] is False
+    health = run_health_test(config, "temporary", session=session)
+    assert not health.ok and health.models == catalog.models
+    assert "刷新模型" in health.detail
+
+
+def test_catalog_rejects_repeated_cursor_and_does_not_expose_raw_response():
+    """分页死循环、空目录、错误重定向都不得回填部分列表。"""
+
+    session = Mock()
+    config = _configuration(AIConfigurationProvider.gemini)
+    key = "temporary"
+    session.get.return_value = _response(
+        {"models": [{"name": "models/a"}], "nextPageToken": "repeated"}
+    )
+    assert not fetch_cloud_catalog(config, key, session=session).ok
+    assert session.get.call_count == 2
+    for response in (
+        _response({"data": [{"id": key}, {"id": 7}, {"id": "bad\nmodel"}]}),
+        _response({"error": key}),
+        _response({"data": [{"id": "accepted"}]}, status_code=302),
+    ):
+        session.get.return_value = response
+        result = fetch_cloud_catalog(config, key, session=session)
+        assert not result.ok and result.models == ()
+        assert key not in repr(result)
 
 
 def test_credential_bearing_redirect_is_rejected_without_echoing_key():

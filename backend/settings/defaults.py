@@ -59,7 +59,7 @@ OPENAI_COMPATIBLE_PRESET_URLS = {
 }
 OPENAI_COMPATIBLE_PRESET_MODELS = {
     "openai": "gpt-5.4",
-    "deepseek": "deepseek-v4-flash",
+    "deepseek": "deepseek-flash",
 }
 OPENAI_COMPATIBLE_PRESET_RESPONSE_FORMATS = {
     "openai": "json_schema",

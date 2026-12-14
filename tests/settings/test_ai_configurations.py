@@ -221,6 +221,34 @@ def test_stage_policy_only_accepts_complete_capability_matching_configs(tmp_path
         raise AssertionError("纯文本模型不应进入图片理解策略")
 
 
+def test_legacy_configuration_can_load_and_be_repaired_without_rebinding_key(tmp_path):
+    """旧配置可读，但修改时必须修复地址，清除后重启也不能从旧键回填。"""
+
+    payload = default_settings().model_dump(mode="json")
+    payload["schema_version"] = 2
+    payload["ai"].pop("configurations")
+    payload["ai"]["openai_compatible"]["base_url"] = "https://old.example.test/v1?key=example"
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    service, secrets = _service(tmp_path)
+    secrets.set("openai_compatible_api_key", "previous-value")
+    service.migrate_legacy_ai_secrets()
+    original = next(item for item in service.load().ai.configurations
+                    if item.id == LEGACY_AI_CONFIGURATION_IDS["openai_compatible"])
+    with pytest.raises(SettingsValidationError, match="HTTPS"):
+        service.save_ai_configuration(original)
+    fixed = original.model_copy(update={"base_url": "https://new.example.test/v1"})
+    with pytest.raises(SettingsValidationError, match="重新输入 API Key"):
+        service.save_ai_configuration(fixed)
+    service.save_ai_configuration(fixed, clear_api_key=True)
+    restarted = SettingsService(SettingsRepository(path), secrets, environment={})
+    restarted.migrate_legacy_ai_secrets()
+    assert restarted.ai_key_for_catalog(fixed) is None
+    assert not restarted.ai_configuration_secret_status(fixed.id).configured
+    restarted.save_ai_configuration(fixed, api_key="replacement-value")
+    assert restarted.ai_key_for_catalog(fixed) == "replacement-value"
+
+
 def test_saved_ai_key_cannot_be_rebound_to_a_new_endpoint(tmp_path: Path) -> None:
     service, secrets = _service(tmp_path)
     original = _cloud_configuration("bound-key", "主模型")
