@@ -31,7 +31,6 @@ from backend.ai.configuration_health import (  # noqa: E402
 )
 from backend.ai.provider_specs import (  # noqa: E402
     PROVIDER_SPEC_BY_ID,
-    provider_specs_view,
 )
 from backend.api.routes import (  # noqa: E402
     GenerateRequest,
@@ -49,6 +48,9 @@ from backend.api.settings_routes import (  # noqa: E402
     DocumentUpdate,
     RuntimeDependencies,
     ai_model_catalog_view,
+    ai_configuration_view,
+    ai_configurations_view,
+    test_case_model_policies_view,
     ai_view,
     apply_ai_update,
     apply_document_update,
@@ -289,129 +291,48 @@ class NativeService:
     ) -> dict[str, Any]:
         """按主菜单层级返回配置状态；这里只读取已保存的检测结果。"""
 
-        document = self.get_document()
-        ai_configurations = self.get_ai_configurations()
-        document_mcp = bool((document.get("document_mcp") or {}).get("configured"))
-        spreadsheet_mcp = bool(
-            (document.get("spreadsheet_mcp") or {}).get("configured")
+        return NativeService.status_from_views(
+            self, self.get_document(), self.get_ai_configurations(), jenkins_configured
         )
-        content_template_url = str(
-            document.get("content_template_url") or ""
-        ).strip()
-        document_template_url = str(
-            document.get("document_template_url") or ""
-        ).strip()
-        template_paths = getattr(self, "default_template_paths", {}) or {}
 
-        def local_template_ready(key: str) -> bool:
-            path = template_paths.get(key)
-            return bool(path and Path(path).is_file())
+    def status_from_views(self, document: dict, ai_configurations: dict, jenkins_configured: bool) -> dict:
+        """启动阶段直接复用已校验的两个快照，避免二次访问凭据库。"""
+        def item(key, label, complete, **extra):
+            return {"id": key, "label": label, "complete": bool(complete), **extra}
 
-        # 在线能力按实际配置条件校验；未配置在线模板时，本地生成链路即可独立完成。
-        needs_document_mcp = bool(document_template_url)
-        needs_spreadsheet_mcp = bool(
-            content_template_url or document_template_url
-        )
-        document_checks = [
-            {
-                "id": "document_mcp",
-                "label": "文档 MCP",
-                "complete": document_mcp,
-                "optional": not needs_document_mcp,
-            },
-            {
-                "id": "spreadsheet_mcp",
-                "label": "表格 MCP",
-                "complete": spreadsheet_mcp,
-                "optional": not needs_spreadsheet_mcp,
-            },
-            {
-                "id": "content_template_url",
-                "label": "用例模板表格",
-                "complete": bool(
-                    content_template_url
-                    or local_template_ready(CONTENT_TEMPLATE)
-                ),
-            },
-            {
-                "id": "document_template_url",
-                "label": "输出文档模板",
-                "complete": bool(
-                    document_template_url
-                    or local_template_ready(OUTPUT_TEMPLATE)
-                ),
-            },
-            {
-                "id": "output_folder_url",
-                "label": "输出文件夹",
-                "complete": bool(str(document.get("output_folder_url") or "").strip()),
-                "optional": not bool(document_template_url),
-            },
-            {
-                "id": "local_output_dir",
-                "label": "本地备份目录",
-                "complete": bool(str(document.get("local_output_dir") or "").strip()),
-            },
+        def present(key):
+            return bool(str(document.get(key) or "").strip())
+
+        def has_template(key):
+            path = (getattr(self, "default_template_paths", None) or {}).get(key)
+            return path and Path(path).is_file()
+
+        # 本地模板可独立运行；只有在线模板启用时才强制相应的 MCP 和目标目录。
+        content, output = present("content_template_url"), present("document_template_url")
+        checks = [
+            item("document_mcp", "文档 MCP", (document.get("document_mcp") or {}).get("configured"),
+                 optional=not output),
+            item("spreadsheet_mcp", "表格 MCP", (document.get("spreadsheet_mcp") or {}).get("configured"),
+                 optional=not (content or output)),
+            item("content_template_url", "用例模板表格", content or has_template(CONTENT_TEMPLATE)),
+            item("document_template_url", "输出文档模板", output or has_template(OUTPUT_TEMPLATE)),
+            item("output_folder_url", "输出文件夹", present("output_folder_url"), optional=not output),
+            item("local_output_dir", "本地备份目录", present("local_output_dir")),
         ]
-        document_ready = all(
-            item["complete"]
-            for item in document_checks
-            if not item.get("optional")
+        ready = all(c["complete"] or c.get("optional") for c in checks)
+        healthy = any(
+            c.get("complete") and c.get("status") == "passed"
+            for c in ai_configurations.get("configurations") or []
         )
-        ai_ready = any(
-            bool(item.get("complete")) and item.get("status") == "passed"
-            for item in ai_configurations.get("configurations") or []
-        )
-        sections = [
-            {
-                "id": "quick_deploy",
-                "label": "快捷部署",
-                "complete": bool(jenkins_configured),
-                "items": [
-                    {
-                        "id": "jenkins",
-                        "label": "Jenkins 配置",
-                        "complete": bool(jenkins_configured),
-                    }
-                ],
-            },
-            {
-                "id": "test_case_generation",
-                "label": "测试用例生成",
-                "complete": document_ready,
-                "items": [
-                    {
-                        "id": "document",
-                        "label": "文档配置",
-                        "complete": document_ready,
-                        "checks": document_checks,
-                    }
-                ],
-            },
-            {
-                "id": "settings",
-                "label": "设置",
-                "complete": ai_ready,
-                "items": [
-                    {
-                        "id": "ai",
-                        "label": "AI 配置",
-                        "complete": ai_ready,
-                        "checks": [
-                            {
-                                "id": "healthy_ai",
-                                "label": "至少一条检测通过的配置",
-                                "complete": ai_ready,
-                            }
-                        ],
-                    }
-                ],
-            },
+        groups = [
+            ("quick_deploy", "快捷部署", item("jenkins", "Jenkins 配置", jenkins_configured)),
+            ("test_case_generation", "测试用例生成", item("document", "文档配置", ready, checks=checks)),
+            ("settings", "设置", item("ai", "AI 配置", healthy, checks=[
+                item("healthy_ai", "至少一条检测通过的配置", healthy)
+            ])),
         ]
-        return {
-            "complete": all(item["complete"] for item in sections),
-            "sections": sections,
-        }
+        sections = [item(key, label, child["complete"], items=[child]) for key, label, child in groups]
+        return {"complete": all(group["complete"] for group in sections), "sections": sections}
 
     def generation_model_info(self) -> dict[str, str]:
         """捕获任务创建时的模型信息，供任务详情与日志持久化显示。"""
@@ -494,32 +415,11 @@ class NativeService:
         return ai_view(self.settings)
 
     def _ai_configuration_view(self, configuration: AIConfiguration) -> dict[str, Any]:
-        spec = PROVIDER_SPEC_BY_ID[configuration.provider]
-        view = {
-            **configuration.model_dump(mode="json"),
-            "provider_label": spec.label,
-            "complete": self.settings.ai_configuration_is_complete(configuration),
-            "display_model": f"{spec.label} · {configuration.model}",
-        }
-        if configuration.provider != AIConfigurationProvider.codex:
-            secret = self.settings.ai_configuration_secret_status(configuration.id)
-            view["secret_status"] = secret.model_dump(mode="json")
-        return view
+        return ai_configuration_view(self.settings, configuration)
 
     def get_ai_configurations(self) -> dict[str, Any]:
-        """返回正常列表、回收站和新增弹窗所需的官方厂商目录。"""
-
-        configurations = self.settings.load().ai.configurations
-        views = [self._ai_configuration_view(item) for item in configurations]
-        return {
-            "providers": provider_specs_view(),
-            "configurations": [
-                item for item in views if item.get("deleted_at") is None
-            ],
-            "recycle_bin": [
-                item for item in views if item.get("deleted_at") is not None
-            ],
-        }
+        """桌面和 HTTP 入口共用同一套可用性判定与密钥掩码。"""
+        return ai_configurations_view(self.settings)
 
     def save_ai_configuration(self, values: dict[str, Any]) -> dict[str, Any]:
         """保存一条完整表单；Codex 内置版本先下载校验再提交元数据。"""
@@ -690,25 +590,7 @@ class NativeService:
         return {"results": results, **self.get_ai_configurations()}
 
     def get_test_case_model_policies(self) -> dict[str, Any]:
-        """返回三个真实调用步骤的策略及可选择的完整配置。"""
-
-        settings = self.settings.load()
-        views = [
-            self._ai_configuration_view(item)
-            for item in settings.ai.configurations
-            if item.deleted_at is None
-        ]
-        complete = [item for item in views if item.get("complete")]
-        return {
-            "policies": settings.ai.test_case_policies.model_dump(mode="json"),
-            "available": {
-                "image_understanding": [
-                    item for item in complete if item.get("vision_enabled")
-                ],
-                "component_matching": complete,
-                "case_generation": complete,
-            },
-        }
+        return test_case_model_policies_view(self.settings)
 
     def save_test_case_model_policy(
         self,

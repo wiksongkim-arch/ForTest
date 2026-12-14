@@ -15,7 +15,6 @@ import os
 import re
 import shutil
 import stat
-import struct
 import subprocess
 import tarfile
 import tempfile
@@ -31,7 +30,9 @@ from urllib.parse import urlparse
 import requests
 from filelock import FileLock, Timeout as FileLockTimeout
 
+from windows_native.pe import validate_x64
 from windows_native.i18n import tr
+from windows_native.json_store import write_json
 
 
 CODEX_CLI_ENV = "FORTEST_CODEX_CLI_BIN"
@@ -114,22 +115,7 @@ def _normalize_version(value: str) -> str:
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=2)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+    write_json(path, payload, durable=True)
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -868,25 +854,7 @@ class CodexRuntimeManager:
 
     @staticmethod
     def _validate_x64_executable(path: Path) -> None:
-        try:
-            with path.open("rb") as stream:
-                if stream.read(2) != b"MZ":
-                    raise CodexRuntimeError("Codex 可执行文件缺少 Windows PE 标记")
-                stream.seek(0x3C)
-                pe_offset_raw = stream.read(4)
-                if len(pe_offset_raw) != 4:
-                    raise CodexRuntimeError("Codex 可执行文件头不完整")
-                pe_offset = struct.unpack("<I", pe_offset_raw)[0]
-                stream.seek(pe_offset)
-                if stream.read(4) != b"PE\x00\x00":
-                    raise CodexRuntimeError("Codex 可执行文件 PE 签名无效")
-                machine_raw = stream.read(2)
-                if len(machine_raw) != 2 or struct.unpack("<H", machine_raw)[0] != 0x8664:
-                    raise CodexRuntimeError("Codex 可执行文件不是 Windows x64 架构")
-        except CodexRuntimeError:
-            raise
-        except OSError as exc:
-            raise CodexRuntimeError(f"无法校验 Codex 可执行文件：{exc}") from None
+        validate_x64(path, "Codex 可执行文件", CodexRuntimeError)
 
     def _probe(self, path: Path, *, kind: str, expected_version: str) -> None:
         commands = [[str(path), "--version"]]

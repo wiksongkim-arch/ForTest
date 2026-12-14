@@ -19,7 +19,7 @@ from windows_native.jenkins.errors import JenkinsError
 from windows_native.jenkins.models import JenkinsConfiguration, JenkinsProject
 from windows_native.jenkins.runner import DeploymentTaskRunner
 from windows_native.jenkins.storage import AtomicJsonStore
-from windows_native.jenkins.tasks import DeploymentTaskRepository
+from windows_native.jenkins.tasks import DeploymentTaskRepository, validated_selection
 
 
 class JenkinsProjectCache:
@@ -197,12 +197,11 @@ class JenkinsDeploymentService:
     def deployment_task(self, task_id: str) -> dict | None:
         return self.tasks.get(task_id)
 
+    def deployment_task_summaries(self) -> list[dict]:
+        return self.tasks.summaries()
+
     def deployment_counts(self) -> dict[str, int]:
-        return {
-            "active": self.tasks.active_count(),
-            "queued": self.tasks.queued_count(),
-            "scheduled": self.tasks.scheduled_count(),
-        }
+        return self.tasks.counts()
 
     def stop_deployment_task(self, task_id: str) -> dict:
         task = self.tasks.get(task_id)
@@ -217,6 +216,9 @@ class JenkinsDeploymentService:
             return task
 
         def mutate(value: dict) -> dict:
+            # 列表刷新和锁内写入之间可能恰好完成部署，终态不可退回停止中。
+            if value.get("status") not in {"queued", "scheduled", "running", "stopping"}:
+                return value
             value["stop_requested"] = True
             value["status"] = "stopping"
             return value
@@ -239,31 +241,8 @@ class JenkinsDeploymentService:
         }:
             raise ValueError("进行中的任务不能重新部署")
         client = self._configured_client()
-        selections: list[dict[str, Any]] = []
-        for item in task.get("template_items") or task.get("items") or []:
-            full_name = str(item.get("project_full_name") or "")
-            environment = str(item.get("environment") or "")
-            branch = str(item.get("branch") or "")
-            project = client.project_details(full_name)
-            if environment not in project.environments:
-                raise JenkinsError(
-                    f"项目 {full_name} 已不再支持环境 {environment}",
-                    code="environment_changed",
-                )
-            if branch not in project.target_branches:
-                raise JenkinsError(
-                    f"项目 {full_name} 的分支已不存在：{branch}",
-                    code="branch_changed",
-                )
-            selections.append(
-                {
-                    "environment": environment,
-                    "project_full_name": full_name,
-                    "project_name": str(item.get("project_name") or ""),
-                    "description": str(item.get("description") or ""),
-                    "branch": branch,
-                }
-            )
+        items = task.get("template_items") or task.get("items") or []
+        selections = [validated_selection(client, item) for item in items]
         # 同一任务只追加执行批次，避免列表中出现一份复制任务。
         retried = self.tasks.redeploy(task_id, selections)
         self.runner.wake()

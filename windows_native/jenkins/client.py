@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import threading
 from collections import deque
@@ -350,27 +349,22 @@ class JenkinsClient:
         params: dict[str, str] | None = None,
     ) -> tuple[Any, dict[str, Any]]:
         url = urljoin(self.base_url, path)
-        try:
-            response = self.session.get(
-                url,
-                params=params,
-                timeout=self.timeout,
-                allow_redirects=False,
-            )
-            if 300 <= int(response.status_code) < 400:
-                location = str(response.headers.get("Location") or "")
-                redirected = urljoin(url, location)
-                if not self._same_origin(url, redirected):
-                    raise JenkinsError(
-                        "Jenkins 将请求重定向到其他主机，已拒绝发送凭据",
-                        code="unsafe_redirect",
-                    )
-                response = self.session.get(
-                    redirected,
-                    params=params,
-                    timeout=self.timeout,
-                    allow_redirects=False,
+        response = self._request(self.session.get, url, params=params)
+        if 300 <= int(response.status_code) < 400:
+            redirected = urljoin(url, str(response.headers.get("Location") or ""))
+            if not self._same_origin(url, redirected):
+                raise JenkinsError(
+                    "Jenkins 将请求重定向到其他主机，已拒绝发送凭据", code="unsafe_redirect"
                 )
+            response = self._request(self.session.get, redirected, params=params)
+        if int(response.status_code) >= 400:
+            self._raise_http_error(int(response.status_code), reading=True)
+        return self._json_response(response)
+
+    def _request(self, send, url: str, **params):
+        """不自动跟随重定向。只有 GET 可以在同源检查后跟随一次。"""
+        try:
+            return send(url, timeout=self.timeout, allow_redirects=False, **params)
         except requests.exceptions.SSLError as exc:
             raise JenkinsError(
                 "Jenkins HTTPS 证书校验失败，请检查证书链或地址",
@@ -389,40 +383,17 @@ class JenkinsClient:
         except requests.exceptions.RequestException as exc:
             raise JenkinsError("Jenkins 请求失败", code="request_failed") from exc
 
-        status = int(response.status_code)
-        if status == 401:
-            raise JenkinsError(
-                "用户名或 API Token 无效",
-                code="authentication_failed",
-                status_code=status,
-            )
-        if status == 403:
-            raise JenkinsError(
-                "账号权限不足：至少需要 Overall/Read 和目标任务的 Job/Read",
-                code="permission_denied",
-                status_code=status,
-            )
-        if status == 404:
-            raise JenkinsError(
-                "Jenkins 地址或目标任务不存在",
-                code="not_found",
-                status_code=status,
-            )
-        if status >= 400:
-            raise JenkinsError(
-                f"Jenkins 返回 HTTP {status}",
-                code="http_error",
-                status_code=status,
-            )
+    @staticmethod
+    def _json_response(response, *, choices: bool = False):
         try:
             payload = response.json()
-        except (ValueError, json.JSONDecodeError) as exc:
-            raise JenkinsError(
-                "Jenkins 返回内容不是有效 JSON，请确认填写的是 Jenkins 根地址",
-                code="invalid_response",
-            ) from exc
+        except ValueError as exc:
+            message = ("Jenkins 项目分支接口返回内容不是有效 JSON" if choices else
+                       "Jenkins 返回内容不是有效 JSON，请确认填写的是 Jenkins 根地址")
+            raise JenkinsError(message, code="invalid_response") from exc
         if not isinstance(payload, dict):
-            raise JenkinsError("Jenkins 返回数据格式异常", code="invalid_response")
+            message = "Jenkins 项目分支接口返回数据格式异常" if choices else "Jenkins 返回数据格式异常"
+            raise JenkinsError(message, code="invalid_response")
         return response, payload
 
     def _post_json_readonly(
@@ -438,25 +409,8 @@ class JenkinsClient:
                 "拒绝通过只读接口访问非项目选项地址",
                 code="unsafe_read_endpoint",
             )
-        response = self._post(
-            path,
-            params=params,
-            data={},
-            accepted={200},
-        )
-        try:
-            payload = response.json()
-        except (ValueError, json.JSONDecodeError) as exc:
-            raise JenkinsError(
-                "Jenkins 项目分支接口返回内容不是有效 JSON",
-                code="invalid_response",
-            ) from exc
-        if not isinstance(payload, dict):
-            raise JenkinsError(
-                "Jenkins 项目分支接口返回数据格式异常",
-                code="invalid_response",
-            )
-        return response, payload
+        response = self._post(path, params=params, data={}, accepted={200})
+        return self._json_response(response, choices=True)
 
     def _post(
         self,
@@ -467,31 +421,7 @@ class JenkinsClient:
         accepted: set[int],
     ) -> Any:
         url = urljoin(self.base_url, path)
-        try:
-            response = self.session.post(
-                url,
-                params=params,
-                data=data,
-                timeout=self.timeout,
-                allow_redirects=False,
-            )
-        except requests.exceptions.SSLError as exc:
-            raise JenkinsError(
-                "Jenkins HTTPS 证书校验失败，请检查证书链或地址",
-                code="tls_error",
-            ) from exc
-        except requests.exceptions.Timeout as exc:
-            raise JenkinsError(
-                "连接 Jenkins 超时，请检查地址、网络或防火墙",
-                code="timeout",
-            ) from exc
-        except requests.exceptions.ConnectionError as exc:
-            raise JenkinsError(
-                "无法连接 Jenkins，请检查地址、端口、网络或服务状态",
-                code="connection_failed",
-            ) from exc
-        except requests.exceptions.RequestException as exc:
-            raise JenkinsError("Jenkins 请求失败", code="request_failed") from exc
+        response = self._request(self.session.post, url, params=params, data=data)
         status = int(response.status_code)
         if status not in accepted:
             self._raise_http_error(status)
@@ -504,30 +434,15 @@ class JenkinsClient:
         return response
 
     @staticmethod
-    def _raise_http_error(status: int) -> None:
-        if status == 401:
-            raise JenkinsError(
-                "用户名或 API Token 无效",
-                code="authentication_failed",
-                status_code=status,
-            )
-        if status == 403:
-            raise JenkinsError(
-                "账号权限不足：触发任务需要 Job/Build，停止任务需要 Job/Cancel",
-                code="permission_denied",
-                status_code=status,
-            )
-        if status == 404:
-            raise JenkinsError(
-                "Jenkins 目标任务或构建不存在",
-                code="not_found",
-                status_code=status,
-            )
-        raise JenkinsError(
-            f"Jenkins 返回 HTTP {status}",
-            code="http_error",
-            status_code=status,
-        )
+    def _raise_http_error(status: int, *, reading: bool = False) -> None:
+        errors = {
+            401: ("authentication_failed", "用户名或 API Token 无效"),
+            403: ("permission_denied", "账号权限不足：至少需要 Overall/Read 和目标任务的 Job/Read"
+                  if reading else "账号权限不足：触发任务需要 Job/Build，停止任务需要 Job/Cancel"),
+            404: ("not_found", "Jenkins 地址或目标任务不存在" if reading else "Jenkins 目标任务或构建不存在"),
+        }
+        code, message = errors.get(status, ("http_error", f"Jenkins 返回 HTTP {status}"))
+        raise JenkinsError(message, code=code, status_code=status)
 
     def _validated_server_url(self, value: Any) -> str:
         """仅保留与已配置 Jenkins 同源的 HTTP(S) 导航地址。"""

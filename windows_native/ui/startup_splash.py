@@ -102,11 +102,15 @@ class StartupLoader:
             deployment_configuration = self.deployment_service.configuration_view()
             deployment_task_settings = self.deployment_service.task_settings_view()
             deployment_projects = self.deployment_service.project_snapshot()
-            deployment_tasks = self.deployment_service.list_deployment_tasks(
-                trashed=False
-            )
-            configuration_status = self.service.configuration_status(
-                jenkins_configured=bool(deployment_configuration.get("configured"))
+            # 首屏只需任务摘要；仍兼容只提供完整快照的旧门面。
+            summary = getattr(self.deployment_service, "deployment_task_summaries", None)
+            deployment_tasks = summary() if callable(summary) else self.deployment_service.list_deployment_tasks(trashed=False)
+            configured = bool(deployment_configuration.get("configured"))
+            aggregate = getattr(self.service, "status_from_views", None)
+            configuration_status = (
+                aggregate(document, ai_configurations, configured)
+                if callable(aggregate)
+                else self.service.configuration_status(jenkins_configured=configured)
             )
 
             self._set_stage("tasks")

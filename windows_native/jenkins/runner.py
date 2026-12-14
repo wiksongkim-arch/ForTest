@@ -7,12 +7,13 @@ import threading
 from datetime import datetime
 from typing import Any, Callable
 
+from windows_native.i18n import tr
 from windows_native.jenkins.errors import JenkinsError
 from windows_native.jenkins.scheduling import (
     next_schedule_occurrence,
     parse_schedule_datetime,
 )
-from windows_native.jenkins.tasks import DeploymentTaskRepository
+from windows_native.jenkins.tasks import SELECTION_FIELDS, DeploymentTaskRepository, validated_selection
 
 
 _TERMINAL_ITEM_STATUSES = frozenset({"completed", "failed", "stopped"})
@@ -79,10 +80,9 @@ class DeploymentTaskRunner:
                     self._fail_task(str(task["task_id"]), str(exc))
 
     def _next_task(self) -> dict | None:
-        tasks = sorted(
-            self.repository.list(trashed=False),
-            key=lambda item: str(item.get("task_id") or ""),
-        )
+        tasks = self.repository.summaries(active_only=True)
+        if not tasks:
+            return None
         # 重启后先恢复上一项活动任务，只有它进入终态后才开始下一迭代。
         for status in ("running", "stopping"):
             task = next(
@@ -114,30 +114,27 @@ class DeploymentTaskRunner:
             if localized_now >= due:
                 return task
 
-        task = next(
-            (item for item in tasks if str(item.get("status")) == "queued"),
-            None,
-        )
-        if task is not None:
-            return task
-        return None
+        return next((task for task in tasks if task.get("status") == "queued"), None)
 
     def _execute(self, task_id: str) -> None:
-        task = self.repository.get(task_id)
-        if task is None:
+        task = self.repository.get(task_id, runtime_only=True)
+        if task is None or task.get("status") in _TERMINAL_TASK_STATUSES | {"saved"}:
             return
         if task.get("stop_requested"):
             self._stop_remote_and_finish(task)
             return
         if str(task.get("status")) in {"queued", "scheduled"}:
             task = self.repository.update(task_id, self._mark_running)
+            if task.get("status") != "running" or task.get("stop_requested"):
+                return
         client = self.client_provider()
 
         # 先把所有尚未提交的子任务送进 Jenkins，再开始任何 queue/build 轮询。
-        self._submit_pending_items(task_id, client)
+        if not self._submit_pending_items(task_id, client):
+            return
         while not self._shutdown.is_set():
-            task = self.repository.get(task_id)
-            if task is None:
+            task = self.repository.get(task_id, runtime_only=True)
+            if task is None or task.get("status") in _TERMINAL_TASK_STATUSES | {"saved", "scheduled"}:
                 return
             if task.get("stop_requested"):
                 self._stop_remote_and_finish(task, client=client)
@@ -152,80 +149,67 @@ class DeploymentTaskRunner:
             if self._shutdown.wait(self.poll_interval):
                 return
 
-    def _submit_pending_items(self, task_id: str, client: Any) -> None:
-        initial = self.repository.get(task_id) or {}
-        item_count = len(initial.get("items") or [])
-        for index in range(item_count):
+    def _pending_items(self, task_id: str, client: Any):
+        """每个远端操作前重查停止标志；提交和跟踪共享同一退出逻辑。"""
+        initial = self.repository.get(task_id, runtime_only=True) or {}
+        for index in range(len(initial.get("items") or [])):
             if self._shutdown.is_set():
                 return
-            task = self.repository.get(task_id)
-            if task is None:
+            task = self.repository.get(task_id, runtime_only=True)
+            if task is None or task.get("status") in _TERMINAL_TASK_STATUSES | {"saved", "scheduled"}:
                 return
             if task.get("stop_requested"):
                 self._stop_remote_and_finish(task, client=client)
                 return
             item = task["items"][index]
-            if (
-                str(item.get("status")) in _TERMINAL_ITEM_STATUSES
-                or item.get("queue_id") is not None
-                or item.get("build_number") is not None
-            ):
+            if str(item.get("status")) not in _TERMINAL_ITEM_STATUSES:
+                yield task, index, item
+
+    def _update_item(self, task_id: str, index: int, action, value) -> None:
+        self.repository.update(task_id, lambda task: action(task, index, value))
+
+    def _submit_pending_items(self, task_id: str, client: Any) -> bool:
+        for _, index, item in self._pending_items(task_id, client):
+            if item.get("queue_id") is not None or item.get("build_number") is not None:
                 continue
-            full_name = str(item.get("project_full_name") or "")
-            environment = str(item.get("environment") or "")
-            branch = str(item.get("branch") or "")
+            if item.get("submission_pending"):
+                # 上一次在 POST 与写回队列号之间异常退出，不能推断远端一定没有收到。
+                self._update_item(task_id, index, self._fail_item, tr("上次提交已中断，请先在 Jenkins 核对构建记录，再决定是否重试。"))
+                continue
             try:
-                project = client.project_details(full_name)
-                if environment not in project.environments:
-                    raise JenkinsError(
-                        f"项目 {full_name} 已不再支持环境 {environment}",
-                        code="environment_changed",
-                    )
-                if branch not in project.target_branches:
-                    raise JenkinsError(
-                        f"项目 {full_name} 的分支已不存在：{branch}",
-                        code="branch_changed",
-                    )
+                choice = validated_selection(client, item)
+                if not self._reserve_submission(task_id, index, item):
+                    return False
                 queued = client.trigger_build(
-                    full_name,
-                    environment=environment,
-                    branch=branch,
+                    choice["project_full_name"], environment=choice["environment"], branch=choice["branch"]
                 )
             except Exception as exc:
-                self.repository.update(
-                    task_id,
-                    lambda value, item_index=index, message=str(exc): self._fail_item(
-                        value,
-                        item_index,
-                        message,
-                    ),
-                )
+                self._update_item(task_id, index, self._fail_item, str(exc))
                 continue
-            self.repository.update(
-                task_id,
-                lambda value, item_index=index, result=queued: self._record_queue(
-                    value,
-                    item_index,
-                    result,
-                ),
-            )
+            self._update_item(task_id, index, self._record_queue, queued)
+        if self._shutdown.is_set():
+            return False
+        task = self.repository.update(task_id, self._mark_submission_finished)
+        return task.get("status") == "running" and bool(task.get("submission_finished"))
 
-        self.repository.update(task_id, self._mark_submission_finished)
+    def _reserve_submission(self, task_id: str, index: int, expected: dict) -> bool:
+        """远端校验返回后在写锁内复核停止意图和批次，只允许同一子任务提交一次。"""
+        reserved = False
+
+        def reserve(task: dict) -> dict:
+            nonlocal reserved
+            items = task.get("items") or []
+            if (task.get("status") == "running" and not task.get("stop_requested")
+                    and not self._shutdown.is_set() and index < len(items) and items[index] == expected):
+                items[index]["submission_pending"] = True
+                reserved = True
+            return task
+
+        self.repository.update(task_id, reserve)
+        return reserved and not self._shutdown.is_set()
 
     def _monitor_items_once(self, task_id: str, client: Any) -> None:
-        task = self.repository.get(task_id) or {}
-        for index in range(len(task.get("items") or [])):
-            if self._shutdown.is_set():
-                return
-            current = self.repository.get(task_id)
-            if current is None:
-                return
-            if current.get("stop_requested"):
-                self._stop_remote_and_finish(current, client=client)
-                return
-            item = current["items"][index]
-            if str(item.get("status")) in _TERMINAL_ITEM_STATUSES:
-                continue
+        for current, index, item in self._pending_items(task_id, client):
             full_name = str(item.get("project_full_name") or "")
             try:
                 if item.get("build_number") is None:
@@ -240,64 +224,19 @@ class DeploymentTaskRunner:
                             f"项目 {full_name} 的 Jenkins 排队任务已取消",
                             code="queue_cancelled",
                         )
-                    if queue.get("build_number") is not None:
-                        self.repository.update(
-                            task_id,
-                            lambda value, item_index=index, result=queue: self._record_build(
-                                value,
-                                item_index,
-                                result,
-                            ),
-                        )
-                    else:
-                        self.repository.update(
-                            task_id,
-                            lambda value, item_index=index, result=queue: self._record_queue_status(
-                                value,
-                                item_index,
-                                result,
-                            ),
-                        )
+                    record = self._record_build if queue.get("build_number") is not None else self._record_queue_status
+                    self._update_item(task_id, index, record, queue)
                     continue
-
-                status = client.build_status(
-                    full_name,
-                    int(item["build_number"]),
-                )
-                self.repository.update(
-                    task_id,
-                    lambda value, item_index=index, result=status: self._record_build_status(
-                        value,
-                        item_index,
-                        result,
-                    ),
-                )
+                status = client.build_status(full_name, int(item["build_number"]))
+                self._update_item(task_id, index, self._record_build_status, status)
                 if status.get("building"):
                     continue
                 result = str(status.get("result") or "UNKNOWN").upper()
-                if result == "SUCCESS":
-                    self.repository.update(
-                        task_id,
-                        lambda value, item_index=index, build=status: self._complete_item(
-                            value,
-                            item_index,
-                            build,
-                        ),
-                    )
-                    continue
-                raise JenkinsError(
-                    f"项目 {full_name} 构建结果为 {result}",
-                    code="build_failed",
-                )
+                if result != "SUCCESS":
+                    raise JenkinsError(f"项目 {full_name} 构建结果为 {result}", code="build_failed")
+                self._update_item(task_id, index, self._complete_item, status)
             except Exception as exc:
-                self.repository.update(
-                    task_id,
-                    lambda value, item_index=index, message=str(exc): self._fail_item(
-                        value,
-                        item_index,
-                        message,
-                    ),
-                )
+                self._update_item(task_id, index, self._fail_item, str(exc))
 
     def _stop_remote_and_finish(self, task: dict, *, client: Any | None = None) -> None:
         if client is None:
@@ -318,14 +257,7 @@ class DeploymentTaskRunner:
                 elif client is not None and item.get("queue_id") is not None:
                     client.cancel_queue_item(int(item["queue_id"]))
             except Exception as exc:
-                self.repository.update(
-                    task_id,
-                    lambda value, item_index=index, message=str(exc): self._record_stop_error(
-                        value,
-                        item_index,
-                        message,
-                    ),
-                )
+                self._update_item(task_id, index, self._record_stop_error, str(exc))
         self.repository.update(task_id, self._mark_stopped)
 
     def _fail_task(self, task_id: str, message: str) -> None:
@@ -360,29 +292,16 @@ class DeploymentTaskRunner:
             return
 
     def _mark_running(self, task: dict) -> dict:
-        task["schema_version"] = 3
+        # 选中任务与取得写锁之间可能收到停止指令，绝不重置这类任务。
+        if task.get("stop_requested") or task.get("status") not in {"queued", "scheduled"}:
+            return task
         task["deployment_type"] = str(task.get("deployment_type") or "iteration")
-        task["orchestration_mode"] = "direct_parallel_subtasks"
         execution_number = int(task.get("execution_number") or 0) + 1
         template = task.get("template_items") or [
-            {
-                key: item.get(key, "")
-                for key in (
-                    "environment",
-                    "project_full_name",
-                    "project_name",
-                    "description",
-                    "branch",
-                )
-            }
+            {key: item.get(key, "") for key in SELECTION_FIELDS}
             for item in task.get("items") or []
         ]
-        task["template_items"] = copy.deepcopy(template)
-        task["items"] = self.repository.runtime_items(
-            str(task.get("task_id") or ""),
-            template,
-            execution_number=execution_number,
-        )
+        self.repository.prepare_items(task, template, execution_number)
         task["execution_number"] = execution_number
         task["active_run_id"] = (
             f"{task.get('task_id')}-run-{execution_number:03d}"
@@ -390,14 +309,7 @@ class DeploymentTaskRunner:
         task["active_run_log_start"] = len(task.get("log_entries") or [])
         task["status"] = "running"
         task["started_at"] = self._now()
-        task["finished_at"] = ""
-        task["duration_seconds"] = 0
-        task["error"] = ""
-        task["current_step"] = 0
-        task["total_steps"] = len(task["items"])
-        task["progress_percent"] = 0
         task["submission_finished"] = False
-        task["stop_requested"] = False
         schedule = task.get("schedule") or {}
         scheduled_for = ""
         if bool(schedule.get("enabled")):
@@ -405,11 +317,6 @@ class DeploymentTaskRunner:
             schedule["state"] = "running"
             schedule["last_run_at"] = scheduled_for
             task["schedule"] = schedule
-        for index, item in enumerate(task.get("items") or [], start=1):
-            # 运行时补齐旧 schema 字段，保证升级中的活动任务可直接恢复。
-            item.setdefault("subtask_id", f"{task.get('task_id')}-{index:03d}")
-            item.setdefault("queue_url", "")
-            item.setdefault("queue_reason", "")
         self._append_log(
             task,
             f"第 {execution_number} 次部署开始"
@@ -420,6 +327,7 @@ class DeploymentTaskRunner:
 
     def _record_queue(self, task: dict, index: int, queued: dict) -> dict:
         item = task["items"][index]
+        item.pop("submission_pending", None)
         item["status"] = "queued"
         item["queue_id"] = int(queued["queue_id"])
         item["queue_url"] = str(queued.get("queue_url") or "")
@@ -436,7 +344,12 @@ class DeploymentTaskRunner:
         return task
 
     def _mark_submission_finished(self, task: dict) -> dict:
-        if task.get("submission_finished"):
+        if task.get("submission_finished") or task.get("status") in _TERMINAL_TASK_STATUSES:
+            return task
+        # 文件短时不可读会提前结束迭代，未提交项留给下一轮，不能误判为队列丢失。
+        if any(item.get("status") not in _TERMINAL_ITEM_STATUSES
+               and item.get("queue_id") is None and item.get("build_number") is None
+               for item in task.get("items") or []):
             return task
         task["submission_finished"] = True
         queued = sum(
@@ -506,6 +419,7 @@ class DeploymentTaskRunner:
 
     def _set_item_failed(self, task: dict, index: int, message: str) -> None:
         item = task["items"][index]
+        item.pop("submission_pending", None)
         item["status"] = "failed"
         item["error"] = str(message or "Jenkins 部署失败")
         item["finished_at"] = self._now()

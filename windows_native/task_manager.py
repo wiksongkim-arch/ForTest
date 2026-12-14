@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import copy
 import inspect
-import json
 import os
 import re
 import threading
@@ -19,7 +18,7 @@ from time import sleep
 from typing import Any, Callable, Protocol
 from uuid import uuid4
 
-from filelock import FileLock
+from windows_native.json_store import AtomicJsonStore, retry_io
 
 from services.requirement_documents import RequirementDocumentSource
 from windows_native.errors import friendly_error
@@ -38,8 +37,7 @@ _INTERRUPTED_MESSAGE = "上次运行被意外中断，请重新生成"
 _SCHEMA_VERSION = 2
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2})
 _EMBEDDED_LOG_TIME = re.compile(r"^\[(\d{2}):(\d{2}):(\d{2})\]\s*")
-_FILE_ACCESS_RETRIES = 20
-_FILE_ACCESS_RETRY_DELAY = 0.025
+_BACKEND_FINAL = _TERMINAL_STATUSES - {"interrupted"}
 
 
 def _embedded_log_timestamp(message: str, reference: str) -> str | None:
@@ -116,48 +114,15 @@ def _validate_parallelism(value: int) -> int:
     return normalized
 
 
-class _TaskRepository:
-    """使用文件锁与原子替换保存任务，避免崩溃留下半份 JSON。"""
-
-    def __init__(self, path: Path):
-        self.path = path
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._file_lock = FileLock(str(path) + ".lock")
-
-    @staticmethod
-    def _read_text_with_retry(path: Path) -> str:
-        """容忍 Windows 杀毒/索引服务造成的短暂共享冲突。"""
-
-        for attempt in range(_FILE_ACCESS_RETRIES):
-            try:
-                return path.read_text(encoding="utf-8")
-            except PermissionError:
-                if attempt + 1 == _FILE_ACCESS_RETRIES:
-                    raise
-                sleep(_FILE_ACCESS_RETRY_DELAY)
-        raise AssertionError("unreachable")
-
-    @staticmethod
-    def _replace_with_retry(source: Path, destination: Path) -> None:
-        """原子替换遇到短暂 Windows 文件占用时重试，避免任务误判失败。"""
-
-        for attempt in range(_FILE_ACCESS_RETRIES):
-            try:
-                os.replace(source, destination)
-                return
-            except PermissionError:
-                if attempt + 1 == _FILE_ACCESS_RETRIES:
-                    raise
-                sleep(_FILE_ACCESS_RETRY_DELAY)
+class _TaskRepository(AtomicJsonStore):
+    """历史版本归一化，并对异常文件留存原件。"""
 
     def load(self) -> list[dict[str, Any]]:
-        with self._file_lock:
+        with self.lock:
             if not self.path.exists():
                 return []
             try:
-                payload = json.loads(self._read_text_with_retry(self.path))
-                if not isinstance(payload, dict):
-                    raise ValueError("任务文件根节点必须是对象")
+                payload = self.read(strict=True)
                 version = int(payload.get("schema_version", 0))
                 if version not in _SUPPORTED_SCHEMA_VERSIONS:
                     raise ValueError(f"不支持的任务文件版本：{version}")
@@ -168,7 +133,7 @@ class _TaskRepository:
             except PermissionError:
                 # 文件仍被外部进程占用时不得把有效数据当作损坏文件隔离或覆盖。
                 raise
-            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            except (OSError, TypeError, ValueError):
                 # 损坏文件先改名保留，程序可继续启动且用户仍能人工恢复原数据。
                 stamp = datetime.now().strftime("%Y%m%d%H%M%S")
                 backup = self.path.with_name(f"{self.path.name}.corrupt-{stamp}")
@@ -179,29 +144,13 @@ class _TaskRepository:
                     )
                     suffix += 1
                 try:
-                    self._replace_with_retry(self.path, backup)
+                    retry_io(os.replace, self.path, backup)
                 except OSError:
                     pass
                 return []
 
     def save(self, tasks: list[dict[str, Any]]) -> None:
-        payload = {
-            "schema_version": _SCHEMA_VERSION,
-            "tasks": tasks,
-        }
-        serialized = json.dumps(payload, ensure_ascii=False, indent=2)
-        with self._file_lock:
-            temporary = self.path.with_name(
-                f".{self.path.name}.{uuid4().hex}.tmp"
-            )
-            try:
-                with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-                    handle.write(serialized)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                self._replace_with_retry(temporary, self.path)
-            finally:
-                temporary.unlink(missing_ok=True)
+        self.write({"schema_version": _SCHEMA_VERSION, "tasks": tasks}, durable=True)
 
     @staticmethod
     def _normalize_loaded(value: object) -> dict[str, Any]:
@@ -347,23 +296,11 @@ class TaskManager:
             if self._stopping:
                 return
             self._stopping = True
-            changed = False
-            now = self._iso_now()
-            for task in self._tasks.values():
-                if task["status"] not in _ACTIVE_STATUSES:
-                    continue
-                task["status"] = "interrupted"
-                task["error"] = _INTERRUPTED_MESSAGE
-                self._append_log_locked(task, _INTERRUPTED_MESSAGE, now)
-                task["finished_at"] = now
-                task["updated_at"] = now
-                changed = True
+            self._repair_interrupted_tasks()
             self._run_tokens.clear()
             self._queue.clear()
             backend_task_ids = list(self._backend_task_ids.values())
             self._backend_task_ids.clear()
-            if changed:
-                self._persist_locked()
             dispatcher = self._dispatcher
             self._condition.notify_all()
         for backend_task_id in backend_task_ids:
@@ -413,30 +350,41 @@ class TaskManager:
                     ),
                     "source_type": source.source_type,
                     "document_source": source.location,
-                    "status": "pending",
-                    "current_block": 0,
-                    "total_blocks": 0,
-                    "logs": [],
-                    "log_entries": [],
-                    "model_info": {},
-                    "result": None,
-                    "error": None,
                     "trashed": False,
-                    "attempt": 1,
-                    "created_at": now,
-                    "started_at": None,
-                    "finished_at": None,
-                    "updated_at": now,
                     "trashed_at": None,
+                    "created_at": now,
                 }
-                token = uuid4().hex
-                self._tasks[task_id] = task
-                self._run_tokens[task_id] = token
-                self._queue.append((task_id, token))
+                self._enqueue_locked(task, now)
                 created.append(task)
             self._persist_locked()
             self._condition.notify_all()
             return copy.deepcopy(created)
+
+    def _enqueue_locked(self, task: dict, now: str) -> None:
+        """新建与重试共用一套运行态，旧线程持有的令牌立刻失效。"""
+        task.update(
+            status="pending", current_block=0, total_blocks=0,
+            logs=[], log_entries=[], model_info={}, result=None, error=None,
+            started_at=None, finished_at=None, updated_at=now,
+            attempt=int(task.get("attempt", 0)) + 1,
+        )
+        key = task["task_id"]
+        self._tasks[key] = task
+        self._run_tokens[key] = token = uuid4().hex
+        self._queue.append((key, token))
+
+    def list_task_summaries(self) -> list[dict]:
+        """列表只投影不可变标量，详情与日志仍通过 get_task 读取独立副本。"""
+        fields = (
+            "task_id", "name", "doc_url", "status", "current_block",
+            "total_blocks", "started_at", "finished_at",
+        )
+        with self._condition:
+            return [
+                {key: task[key] for key in fields}
+                for key in sorted(self._tasks, reverse=True)
+                if not (task := self._tasks[key])["trashed"]
+            ]
 
     def list_tasks(
         self,
@@ -487,25 +435,7 @@ class TaskManager:
                 raise ValueError("请先从回收站恢复任务")
             if task["status"] in _ACTIVE_STATUSES:
                 raise ValueError("任务正在执行或排队，不能重复生成")
-            token = uuid4().hex
-            task.update(
-                {
-                    "status": "pending",
-                    "current_block": 0,
-                    "total_blocks": 0,
-                    "logs": [],
-                    "log_entries": [],
-                    "model_info": {},
-                    "result": None,
-                    "error": None,
-                    "attempt": int(task["attempt"]) + 1,
-                    "updated_at": self._iso_now(),
-                    "started_at": None,
-                    "finished_at": None,
-                }
-            )
-            self._run_tokens[task_id] = token
-            self._queue.append((task_id, token))
+            self._enqueue_locked(task, self._iso_now())
             self._persist_locked()
             self._condition.notify_all()
             return copy.deepcopy(task)
@@ -635,15 +565,9 @@ class TaskManager:
                 try:
                     worker.start()
                 except Exception as exc:
-                    message = friendly_error(exc)
-                    task["status"] = "failed"
-                    task["error"] = message
-                    self._append_log_locked(task, message)
-                    task["finished_at"] = self._iso_now()
-                    task["updated_at"] = self._iso_now()
+                    self._fail_task(task_id, token, friendly_error(exc))
                     self._run_tokens.pop(task_id, None)
                     self._active_workers = max(0, self._active_workers - 1)
-                    self._persist_locked()
                     self._condition.notify_all()
 
     def _run_task(
@@ -680,12 +604,7 @@ class TaskManager:
                     self._fail_task(task_id, token, "生成任务已不存在")
                     return
                 self._apply_backend_snapshot(task_id, token, snapshot)
-                if status in {
-                    "completed",
-                    "partial_failure",
-                    "failed",
-                    "stopped",
-                }:
+                if status in _BACKEND_FINAL:
                     self._release_backend_task(backend_task_id)
                     return
                 sleep(self._poll_interval)
@@ -694,8 +613,9 @@ class TaskManager:
         finally:
             with self._condition:
                 self._active_workers = max(0, self._active_workers - 1)
-                self._backend_task_ids.pop(task_id, None)
+                # 停止后可立即重试，旧工作线程不得删除新批次的取消句柄。
                 if self._run_tokens.get(task_id) == token:
+                    self._backend_task_ids.pop(task_id, None)
                     self._run_tokens.pop(task_id, None)
                 self._condition.notify_all()
 
@@ -732,16 +652,9 @@ class TaskManager:
             task = self._tasks.get(task_id)
             if task is None or self._run_tokens.get(task_id) != token:
                 return
-            backend_status = str(snapshot.get("status") or "running")
-            # 后端 pending 已经占用了桌面调度槽位，桌面统一显示为“执行中”。
-            status = "running" if backend_status == "pending" else backend_status
-            if status not in {
-                "running",
-                "completed",
-                "partial_failure",
-                "failed",
-                "stopped",
-            }:
+            # 后端 pending 和未知状态同样占用桌面调度槽位。
+            status = str(snapshot.get("status") or "")
+            if status not in _BACKEND_FINAL:
                 status = "running"
             logs = snapshot.get("logs")
             result = snapshot.get("result")
@@ -761,49 +674,37 @@ class TaskManager:
             if completed_value is None:
                 # 兼容尚未提供 completed_block 的旧后端状态。
                 completed_value = snapshot.get("current_block")
-            if isinstance(result, dict):
-                usage = result.get("provider_usage")
-                if isinstance(usage, dict):
-                    model_info = dict(task.get("model_info") or {})
-                    effective_model = str(usage.get("model") or "").strip()
-                    if effective_model:
-                        model_info["model_version"] = effective_model
-                    runtime_mode = str(usage.get("runtime_mode") or "").strip()
-                    if runtime_mode:
-                        model_info["runtime"] = runtime_mode
-                    provider_name = str(usage.get("provider") or "").strip()
-                    if provider_name:
-                        model_info["provider"] = provider_name
-                    task["model_info"] = model_info
+            model = task.get("model_info") or {}
+            usage = result.get("provider_usage") if isinstance(result, dict) else None
+            if isinstance(usage, dict):
+                model = model.copy()
+                for key, field in (("model", "model_version"), ("runtime_mode", "runtime"), ("provider", "provider")):
+                    if value := str(usage.get(key) or "").strip():
+                        model[field] = value
+
+            # 没有任何变化时不重建时间戳、不复制整份生成结果，也不写回磁盘。
+            messages = self._model_log_lines(model)
+            if isinstance(logs, list):
+                messages.extend(map(str, logs))
             candidate = {
                 "status": status,
+                "name": name.strip() if isinstance(name, str) and name.strip() else task["name"],
                 "current_block": max(0, int(completed_value or 0)),
                 "total_blocks": max(0, int(snapshot.get("total_blocks") or 0)),
-                "result": copy.deepcopy(result) if isinstance(result, dict) else None,
+                "result": result if isinstance(result, dict) else None,
                 "error": str(error) if error else None,
+                "model_info": model,
+                "logs": messages,
             }
-            backend_logs = [str(item) for item in logs] if isinstance(logs, list) else []
-            combined_logs = [*self._model_log_lines(task.get("model_info") or {}), *backend_logs]
-            candidate["logs"] = combined_logs
-            candidate["log_entries"] = self._merge_log_entries(
-                task.get("log_entries") or [],
-                combined_logs,
-            )
-            changed = any(task[key] != value for key, value in candidate.items())
-            if isinstance(name, str) and name.strip() and task["name"] != name.strip():
-                task["name"] = name.strip()
-                changed = True
-            if not changed:
+            if all(task[key] == value for key, value in candidate.items()):
                 return
+            if task["logs"] != messages:
+                task["log_entries"] = self._merge_log_entries(task["log_entries"], messages)
+            candidate["result"] = copy.deepcopy(candidate["result"])
             task.update(candidate)
-            if status in {
-                "completed",
-                "partial_failure",
-                "failed",
-                "stopped",
-            }:
-                task["finished_at"] = task.get("finished_at") or self._iso_now()
             task["updated_at"] = self._iso_now()
+            if status in _BACKEND_FINAL:
+                task["finished_at"] = task.get("finished_at") or task["updated_at"]
             self._persist_locked()
 
     def _fail_task(self, task_id: str, token: str, message: str) -> None:
@@ -889,9 +790,8 @@ class TaskManager:
         return task
 
     def _persist_locked(self) -> None:
-        self._repository.save(
-            [copy.deepcopy(item) for item in self._tasks.values()]
-        )
+        # 持有调度锁，同步序列化期间不会有并发写入，无须复制历史日志。
+        self._repository.save(list(self._tasks.values()))
 
     def _capture_model_info(self, task_id: str, token: str) -> None:
         """在工作线程捕获配置，避免创建任务时阻塞 Qt 界面。"""

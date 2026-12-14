@@ -7,28 +7,32 @@ from pathlib import Path
 from typing import Any
 
 
-class LazyNativeService:
-    """线程安全地解析完整 backend/Codex 依赖；正式入口会在启动页主动预热。"""
+class _LazyService:
+    """各门面独立持锁，解析前不导入业务包，也不反射私有属性。"""
 
     def __init__(self, data_root: Path):
-        self.data_root = data_root
+        self.data_root = Path(data_root)
         self._instance: Any | None = None
-        self._lock = threading.Lock()
+        self._resolve_lock = threading.Lock()
 
     def _resolve(self):
-        if self._instance is not None:
-            return self._instance
-        with self._lock:
-            if self._instance is None:
-                from windows_native.native_service import NativeService
-
-                self._instance = NativeService(self.data_root)
+        if self._instance is None:
+            with self._resolve_lock:
+                if self._instance is None:
+                    self._instance = self._create()
         return self._instance
 
     def __getattr__(self, name: str):
         if name.startswith("_"):
             raise AttributeError(name)
         return getattr(self._resolve(), name)
+
+
+class LazyNativeService(_LazyService):
+    def _create(self):
+        from windows_native.native_service import NativeService
+
+        return NativeService(self.data_root)
 
     def stop_loaded_services(self) -> None:
         """退出时只停止已解析服务，避免未使用功能反而延长关机。"""
@@ -38,28 +42,21 @@ class LazyNativeService:
             instance.stop_eim()
 
 
-class LazyJenkinsDeploymentService:
+class LazyJenkinsDeploymentService(_LazyService):
     """线程安全地解析 Jenkins、Keyring 与调度器依赖。"""
 
     def __init__(self, data_root: Path):
-        self.data_root = Path(data_root)
-        self._instance: Any | None = None
-        self._resolve_lock = threading.Lock()
+        super().__init__(data_root)
         self._lifecycle_lock = threading.Lock()
         self._background_lock = threading.Lock()
         self._background_thread: threading.Thread | None = None
         self._background_ready = threading.Event()
         self._stop_requested = False
 
-    def _resolve(self):
-        if self._instance is not None:
-            return self._instance
-        with self._resolve_lock:
-            if self._instance is None:
-                from windows_native.jenkins import JenkinsDeploymentService
+    def _create(self):
+        from windows_native.jenkins import JenkinsDeploymentService
 
-                self._instance = JenkinsDeploymentService(self.data_root)
-        return self._instance
+        return JenkinsDeploymentService(self.data_root)
 
     def start(self) -> None:
         """解析完成后启动调度；关闭请求先到达时不再创建后台线程。"""
@@ -109,8 +106,3 @@ class LazyJenkinsDeploymentService:
             instance = self._instance
             if instance is not None:
                 instance.stop()
-
-    def __getattr__(self, name: str):
-        if name.startswith("_"):
-            raise AttributeError(name)
-        return getattr(self._resolve(), name)

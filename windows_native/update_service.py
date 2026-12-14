@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import struct
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +13,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from windows_native.pe import validate_x64
 from windows_native.product import PRODUCT_VERSION
 from windows_native.release_version import parse_release_version
 
@@ -349,21 +349,7 @@ class UpdateService:
 
     @staticmethod
     def _validate_x64_executable(path: Path) -> None:
-        try:
-            with path.open("rb") as stream:
-                if stream.read(2) != b"MZ":
-                    raise UpdateError("更新安装包缺少 Windows PE 标记")
-                stream.seek(0x3C)
-                offset = struct.unpack("<I", stream.read(4))[0]
-                stream.seek(offset)
-                if stream.read(4) != b"PE\x00\x00":
-                    raise UpdateError("更新安装包 PE 签名无效")
-                if struct.unpack("<H", stream.read(2))[0] != 0x8664:
-                    raise UpdateError("更新安装包不是 Windows x64 架构")
-        except UpdateError:
-            raise
-        except (OSError, struct.error):
-            raise UpdateError("无法校验更新安装包") from None
+        validate_x64(path, "更新安装包", UpdateError)
 
     @staticmethod
     def _default_launcher(path: str) -> None:

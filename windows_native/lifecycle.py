@@ -17,11 +17,11 @@ import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any, Callable
 from uuid import uuid4
 
 from backend.security.redaction import redact_log_text
+from windows_native.json_store import write_json
 
 
 _MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -76,30 +76,6 @@ def _safe_int(value: object, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError, OverflowError):
         return default
-
-
-def _atomic_write_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path: Path | None = None
-    try:
-        with NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            newline="\n",
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            dir=path.parent,
-            delete=False,
-        ) as stream:
-            temporary_path = Path(stream.name)
-            json.dump(value, stream, ensure_ascii=False, indent=2, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary_path, path)
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
 
 
 class LifecycleDiagnostics:
@@ -178,7 +154,7 @@ class LifecycleDiagnostics:
                 "version": self.version,
                 "launch_mode": str(launch_mode),
             }
-            _atomic_write_json(self.marker_path, self._marker_payload)
+            write_json(self.marker_path, self._marker_payload, durable=True)
             self.record(
                 "run_started",
                 started_at=started_at,
@@ -208,7 +184,7 @@ class LifecycleDiagnostics:
                 }
             )
             try:
-                _atomic_write_json(self.marker_path, payload)
+                write_json(self.marker_path, payload, durable=True)
             except OSError:
                 if not self._heartbeat_failure_recorded:
                     self._heartbeat_failure_recorded = True
