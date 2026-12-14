@@ -1,14 +1,14 @@
-# ForTest 原生 Windows 桌面端
+# ForTest-Fast 原生 Windows 桌面端
 
-ForTest 是独立于原网页版的纯原生 Windows x64 工程。界面使用 Qt Widgets，
+ForTest-Fast 是独立于原网页版的纯原生 Windows x64 工程。界面使用 Qt Widgets，
 业务逻辑直接调用项目既有 `backend`、`services` 与 `utils` 模块，不启动
 FastAPI、Uvicorn、Streamlit、WebView，也不监听本地端口。
 
 ## 当前版本
 
-- 版本号：`0.2.19.261214001`
-- 版本格式：`major.minor.patch.yymmddxxx`，`yymmdd` 按 Asia/Shanghai 当天日期，`xxx` 为当日迭代 `001`–`999`；本次使用 `0.2.19.261214001`。
-- 界面、产品文本版本、标签和安装包使用完整版本；Windows 数字资源每段限 16 位，因此本次兼容映射为 `0.2.19.1`，更新检查比较完整日期迭代。
+- 版本号：`0.2.19.261214002`
+- 版本格式：`major.minor.patch.yymmddxxx`，`yymmdd` 按 Asia/Shanghai 当天日期，`xxx` 为当日迭代 `001`–`999`；本次使用 `0.2.19.261214002`。
+- 界面、产品文本版本、标签和安装包使用完整版本；Windows 数字资源每段限 16 位，因此本次兼容映射为 `0.2.19.2`，更新检查比较完整日期迭代。
 - EIM 监听默认开放，无需启用变量；显式 `FORTEST_ENABLE_EIM=0` 可用于临时关闭。
 - 外观模式：跟随系统、浅色、深色
 - 任务模式：持久化任务列表与可配置的并行执行队列
@@ -32,11 +32,9 @@ FastAPI、Uvicorn、Streamlit、WebView，也不监听本地端口。
 - `process_policy.py`：只在原生进程内隐藏 Codex SDK、CLI、Git 等子进程窗口。
 - `ui/`：测试用例生成、集中配置、任务回收站、AI 配置与外观页面。
 
-原生端统一使用 `%LOCALAPPDATA%\ForTest\UserData` 保存配置、任务、日志与输出。
-首次启动会优先从 `%LOCALAPPDATA%\QAQ\UserData`，再依次从
-`%LOCALAPPDATA%\ForTester\UserData` 和 `%LOCALAPPDATA%\PRDtoCASE`
-安全迁移可复用数据；旧目录仍保留，
-因此不会改变原网页版的数据或运行状态。
+原生端统一使用 `%LOCALAPPDATA%\ForTest-Fast\UserData` 保存配置、任务、日志与输出。
+Fast 与常规版可并行运行。首次启动需要单独配置，卸载不会清理常规版数据。
+更新仅识别本仓库的 Fast 专属标签和同名安装包。
 
 ## 构建
 
@@ -49,7 +47,7 @@ FastAPI、Uvicorn、Streamlit、WebView，也不监听本地端口。
 最终安装包位于：
 
 ```text
-windows_native\dist\installer\ForTest-Windows-x64-Setup-0.2.19.261214001.exe
+windows_native\dist\installer\ForTest-Fast-Windows-x64-Setup-0.2.19.261214002.exe
 ```
 
 构建生成的诊断、隐私审计和安装日志保存在本机 `windows_native/.build/`。

@@ -1,19 +1,21 @@
 English | [简体中文](./README.md)
 
-# ForTest
+# ForTest-Fast
 
 A native Windows desktop tool developed with the assistance of Codex for software test engineers, focused on Jenkins deployment, high-quality test case generation, and DingTalk event archiving.
 
-[Download the latest release](https://github.com/wiksongkim-arch/ForTest/releases/latest) · [Report an issue](https://github.com/wiksongkim-arch/ForTest/issues) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
+[Download ForTest-Fast](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.19.261214002) · [Report an issue](https://github.com/wiksongkim-arch/ForTest/issues) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
 
 ## Introduction
 
-ForTest is a Windows desktop tool developed with the assistance of Codex for software test engineers. It turns repetitive and fragmented testing work into clear, reusable, and traceable workflows, reducing the need to switch repeatedly among requirement documents, models, test case templates, and deployment platforms.
+ForTest-Fast is a Windows desktop tool developed with the assistance of Codex for software test engineers. It turns repetitive and fragmented testing work into clear, reusable, and traceable workflows, reducing the need to switch repeatedly among requirement documents, models, test case templates, and deployment platforms.
 
 The current release is a fully native Windows x64 desktop application. It does not depend on a browser interface and does not start Streamlit, FastAPI, or a local web service. It contains **Jenkins Quick Deploy**, **Test Case Generation**, and **EIM Monitoring**.
 
-## v0.2.19.261214001 Highlights
+## v0.2.19.261214002 Highlights
 
+- Install alongside the [standard edition](https://github.com/wiksongkim-arch/ForTest/releases/latest). Fast keeps its own settings, saved credentials, startup entry and update channel. System environment variables and the local Codex login remain shared. Configure connections on first launch. Uninstalling Fast leaves the standard edition intact.
+- EIM uses indexed date ranges for daily totals. The model selector reuses text measurements, and unchanged built-in templates reuse their parsed structure. Custom template changes are still read from disk.
 - Open the [DingTalk MCP Market](https://aihub.dingtalk.com/#/mcp-market/mcp) from test case settings. Get the Docs and Sheets connections separately, paste each HTTP URL or JSON configuration and run a read-only check. Keep these credentials private.
 - EIM checks imported event ID bindings against the destination schema. Legacy packages also support spaced field names such as “EIM 事件 ID”. If the match is ambiguous, bind a dedicated text field in the workbench.
 - Select a provider and enter your key in AI settings to refresh the models available to your account. Select and save a replacement to change an existing configuration. You can still enter a model ID manually.
@@ -38,7 +40,7 @@ The current release primarily uses **document MCP integration** for online docum
 
 EIM Monitoring is visible by default. Complete DingTalk authorization and configure the source group and archive destination before explicitly starting a task. Previously running tasks follow the restore preference under Connection and Runtime Settings.
 
-EIM Monitoring receives DingTalk group events through a pinned, verified DWS v1.0.60 runtime with an isolated configuration directory. Events pass through normalization, deduplication, restricted EIM DSL rules, and bounded retries before being written to DingTalk Docs, Sheets, or AI Tables. When commit status is uncertain, ForTest reads back the idempotency marker first; disconnect gaps that cannot be reconciled reliably are surfaced as Degraded.
+EIM Monitoring receives DingTalk group events through a pinned, verified DWS v1.0.60 runtime with an isolated configuration directory. Events pass through normalization, deduplication, restricted EIM DSL rules, and bounded retries before being written to DingTalk Docs, Sheets, or AI Tables. When commit status is uncertain, ForTest-Fast reads back the idempotency marker first; disconnect gaps that cannot be reconciled reliably are surfaced as Degraded.
 
 Tasks support structured rules and mappings, sanitized sample tests, immutable versions, log export, credential-free configuration import/export, a recycle bin, tray operation, and startup restoration. Deterministic tasks never call AI. Optional AI build and runtime steps are restricted to registered actions, explicit input fields, daily budgets, and failure policies. See the [EIM Monitoring Guide](docs/eim-monitoring.en.md) for connection, permission, self-loop, cost, privacy, and troubleshooting details.
 
@@ -58,7 +60,7 @@ This roadmap describes the current direction of exploration and is not a commitm
 
 - Native Qt desktop experience with system, light, and dark appearance modes.
 - Instant switching among Simplified Chinese, Traditional Chinese, and English.
-- Configuration, task history, logs, and generated files are stored under `%LOCALAPPDATA%\ForTest\UserData` instead of the installation directory.
+- Configuration, task history, logs, and generated files are stored under `%LOCALAPPDATA%\ForTest-Fast\UserData` instead of the installation directory.
 - Secrets are stored separately from ordinary settings, and credentials are redacted from logs and error messages.
 - Built-in task queues, recycle bins, actionable error messages, and recoverable data migration.
 - Lifecycle logs capture window/tray exit paths, Windows session shutdown, event-loop return, and redacted exceptions, with a heartbeat that detects a previously interrupted run.
@@ -77,10 +79,10 @@ This roadmap describes the current direction of exploration and is not a commitm
 
 ### Installation and First Use
 
-1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest) and download `ForTest-Windows-x64-Setup-0.2.19.261214001.exe`.
+1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.19.261214002) and download `ForTest-Fast-Windows-x64-Setup-0.2.19.261214002.exe`.
 2. When upgrading from `0.2.18` or earlier, download and run the new installer directly; those versions do not recognize dated iteration tags in their update checker.
-3. Compare the file against the SHA-256 value on the Release page, then run the installer. ForTest installs to the current user's directory by default and does not require administrator privileges.
-4. Start ForTest and complete the required setup shown on the home screen:
+3. Compare the file against the SHA-256 value on the Release page, then run the installer. ForTest-Fast installs to the current user's directory by default and does not require administrator privileges.
+4. Start ForTest-Fast and complete the required setup shown on the home screen:
    - Quick Deploy: enter the Jenkins URL, username, and API Token, then test the connection.
    - Test Case Generation: configure the document MCP, output destination, models, and prompts. When using Codex CLI, follow the in-app guidance to sign in or select a runtime.
    - EIM Monitoring: open Connection and Runtime Settings, complete official DingTalk authorization, and confirm group discovery and event capabilities.
@@ -94,13 +96,13 @@ This roadmap describes the current direction of exploration and is not a commitm
 
 Refresh projects, run single or iteration deployments, schedule tasks, and track execution status.
 
-![ForTest Jenkins Quick Deploy interface](png/1en.png)
+![ForTest-Fast Jenkins Quick Deploy interface](png/1en.png)
 
 ### Staged Test Case Generation
 
 The generation page provides direct access to online output, local backups, the task queue, and the recycle bin.
 
-![ForTest test case generation task interface](png/2en.png)
+![ForTest-Fast test case generation task interface](png/2en.png)
 
 Open the document tab in test case settings to get connection instructions and check MCP.
 
@@ -108,40 +110,40 @@ Open the document tab in test case settings to get connection instructions and c
 
 Each processing stage can use its own model, prompt version, and test case component template, allowing a team's methodology to become a reusable workflow.
 
-![ForTest staged test case configuration interface](png/3en.png)
+![ForTest-Fast staged test case configuration interface](png/3en.png)
 
 ### AI and Runtime Settings
 
 Manage model configurations, Codex CLI sources and versions, models, and reasoning parameters in one place, with individual connection checks.
 
-![ForTest AI and Codex CLI settings interface](png/4en.png)
+![ForTest-Fast AI and Codex CLI settings interface](png/4en.png)
 
 ![Refresh the provider model list](png/aien.png)
 
-![ForTest Codex CLI version selection dialog](png/8en.png)
+![ForTest-Fast Codex CLI version selection dialog](png/8en.png)
 
 ### EIM Monitoring
 
 The overview brings the connection boundary, runtime metrics, task states, and governance actions together. The task workbench tests rules, publishes immutable versions, and requires an explicit start.
 
-![ForTest EIM Monitoring overview](png/7en.png)
+![ForTest-Fast EIM Monitoring overview](png/7en.png)
 
 ### Batch Tasks and Application Updates
 
 Link mode accepts multiple requirements-document addresses, one per line. Tasks are created and started in input order, and the editor scrolls both horizontally and vertically.
 
-![ForTest multi-link batch task dialog](png/6en.png)
+![ForTest-Fast multi-link batch task dialog](png/6en.png)
 
 Appearance now lives in Settings immediately after AI Settings. The Other tab can target a GitHub repository and either check for or immediately install a Release update.
 
-![ForTest automatic update settings interface](png/5en.png)
+![ForTest-Fast automatic update settings interface](png/5en.png)
 
 > Preview images use demonstration or redacted data. Before attaching an image to an Issue, remove document links, accounts, tokens, local paths, and business data.
 
 ## Current Limitations
 
 - Only a Windows x64 desktop edition is currently available; macOS, Linux, ARM64, and web editions are not supported.
-- The first EIM release supports DingTalk only. Official DWS v1.0.60 filters messages sent by the currently authorized OAuth account through `isSelfLoop`; ForTest keeps this boundary visible in the UI and does not bypass it through polling or private APIs. Messages from other members and bots are monitored normally.
+- The first EIM release supports DingTalk only. Official DWS v1.0.60 filters messages sent by the currently authorized OAuth account through `isSelfLoop`; ForTest-Fast keeps this boundary visible in the UI and does not bypass it through polling or private APIs. Messages from other members and bots are monitored normally.
 - Online requirements currently use the document MCP workflow; other collaboration platforms have not yet been released as stable capabilities.
 - Codex CLI is the primary model invocation path currently under focused validation. Treat other models and compatible interfaces according to their in-app check results.
 - Jenkins, document platform, and model operations remain subject to the permissions, network access, certificates, and quotas of those external services.
@@ -186,14 +188,14 @@ The resulting installer is written to `windows_native/dist/installer/`. See [`do
 
 ## Source Availability and Collaboration
 
-ForTest welcomes contributions within clearly defined boundaries:
+ForTest-Fast welcomes contributions within clearly defined boundaries:
 
 - Use [GitHub Issues](https://github.com/wiksongkim-arch/ForTest/issues) to report reproducible problems or suggest improvements. Do not attach real credentials, private documents, or internal service addresses.
 - Before contributing code, read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md). Keep changes focused and include the relevant tests and localized UI text.
 - Whenever `README.md` or `README.en.md` changes, update the other language in the same commit and verify the matching screenshots, links, and capability boundaries.
 - Report security vulnerabilities through the private channel described in [`SECURITY.md`](SECURITY.md), rather than disclosing them first in a public Issue.
-- Pull Requests and pushes to `main` run the privacy gate and both regression test suites on Windows.
+- Pull Requests and pushes to `main` or `fast` run the privacy gate and both regression test suites on Windows.
 
 This project's source is published under the [PolyForm Noncommercial License 1.0.0](LICENSE). Personal learning, research, testing, and other noncommercial uses are permitted, as are modification and distribution within the same noncommercial boundary. Commercial use, commercial integration, or redistribution for a commercial purpose requires separate written permission from `wiksongkim-arch`. Third-party dependencies, fonts, icons, and templates remain subject to their respective licenses.
 
-ForTest is therefore a **source-available** project, not open-source software under the OSI definition. Before downloading, using, or distributing it, refer to the complete [`LICENSE`](LICENSE) text in this repository.
+ForTest-Fast is therefore a **source-available** project, not open-source software under the OSI definition. Before downloading, using, or distributing it, refer to the complete [`LICENSE`](LICENSE) text in this repository.

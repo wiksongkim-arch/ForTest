@@ -6,7 +6,7 @@ on:
       tag:
         description: Existing annotated tag (v… or fast-v…)
         required: true
-        default: v0.2.19.261214001
+        default: fast-v0.2.19.261214002
         type: string
 
 # 发布流程仅在发布步骤使用 GitHub 短期令牌，不保存长期凭据。

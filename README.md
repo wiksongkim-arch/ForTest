@@ -1,19 +1,21 @@
 [English](./README.en.md) | 简体中文
 
-# ForTest
+# ForTest-Fast
 
 由 Codex 协助开发、面向软件测试工程师的 Windows 桌面工具，聚焦 Jenkins 快捷部署、高质量测试用例生成与钉钉事件归档。
 
-[下载最新版本](https://github.com/wiksongkim-arch/ForTest/releases/latest) · [提交问题](https://github.com/wiksongkim-arch/ForTest/issues) · [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
+[下载 ForTest-Fast](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.19.261214002) · [提交问题](https://github.com/wiksongkim-arch/ForTest/issues) · [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
 ## 简介
 
-ForTest 是一款使用 Codex 参与开发、面向软件测试工程师的 Windows 桌面端工具。项目希望把重复、分散的测试工作沉淀为清晰、可复用、可追踪的标准流程，减少测试人员在需求文档、模型、用例模板和部署平台之间反复切换的成本。
+ForTest-Fast 是一款使用 Codex 参与开发、面向软件测试工程师的 Windows 桌面端工具。项目希望把重复、分散的测试工作沉淀为清晰、可复用、可追踪的标准流程，减少测试人员在需求文档、模型、用例模板和部署平台之间反复切换的成本。
 
 当前版本为纯 Windows x64 桌面应用，不依赖浏览器界面，也不会启动 Streamlit、FastAPI 或本地 Web 服务；目前包含 **Jenkins 快捷部署**、**测试用例生成**，以及 **EIM 监听**。
 
-## v0.2.19.261214001 更新摘要
+## v0.2.19.261214002 更新摘要
 
+- 可与[常规版](https://github.com/wiksongkim-arch/ForTest/releases/latest)并存。Fast 有独立的用户目录、应用保存的凭据、开机启动项和更新通道。系统环境变量和本机 Codex 登录仍可共用。首次使用请配置连接。卸载 Fast 会保留常规版及其数据。
+- EIM 按日期索引统计当日任务，模型下拉框复用文字测量结果。内置模板内容未变时复用解析结果，修改过的模板仍会重新读取。
 - 用例配置新增[钉钉 MCP 市场](https://aihub.dingtalk.com/#/mcp-market/mcp)入口。分别获取文档和表格的连接后，可粘贴完整 HTTP 地址或 JSON 配置并只读检测。连接中包含凭据，请勿转发。
 - EIM 跨设备导入会对照目标结构恢复事件 ID 绑定，兼容旧包中的 “EIM 事件 ID” 等带空格的字段名。若无法唯一匹配，请在工作台手动绑定专用文本字段。
 - 在 AI 配置中选定厂商并填写密钥后，可刷新账号可用的模型。已有配置需选中模型并保存才会切换，仍支持手动填写模型 ID。
@@ -58,7 +60,7 @@ EIM 监听使用固定校验、独立配置目录的 DWS v1.0.60 接收钉钉群
 
 - Qt桌面体验，支持跟随系统、浅色和深色外观。
 - 简体中文、繁体中文和英文界面可即时切换。
-- 配置、任务记录、日志和生成文件统一保存在 `%LOCALAPPDATA%\ForTest\UserData`，不写入安装目录。
+- 配置、任务记录、日志和生成文件统一保存在 `%LOCALAPPDATA%\ForTest-Fast\UserData`，不写入安装目录。
 - 密钥与普通配置分离保存，日志和错误信息会执行凭据脱敏。
 - 内置任务队列、回收站、异常提示和可恢复的数据迁移机制。
 - 生命周期日志会记录窗口/托盘退出路径、系统会话结束、事件循环返回和脱敏异常，并以心跳识别上次运行是否意外中断。
@@ -77,10 +79,10 @@ EIM 监听使用固定校验、独立配置目录的 DWS v1.0.60 接收钉钉群
 
 ### 安装与首次使用
 
-1. 打开 [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest)，下载 `ForTest-Windows-x64-Setup-0.2.19.261214001.exe`。
+1. 打开 [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.19.261214002)，下载 `ForTest-Fast-Windows-x64-Setup-0.2.19.261214002.exe`。
 2. 从 `0.2.18` 或更早版本升级时，请直接下载并运行新版安装包；旧版更新检查尚不识别日期迭代标签。
-3. 对照 Release 页面提供的 SHA-256 校验值确认文件完整性，然后运行安装程序。ForTest 默认安装到当前用户目录，不要求管理员权限。
-4. 启动 ForTest，根据首页配置状态完成必要设置：
+3. 对照 Release 页面提供的 SHA-256 校验值确认文件完整性，然后运行安装程序。ForTest-Fast 默认安装到当前用户目录，不要求管理员权限。
+4. 启动 ForTest-Fast，根据首页配置状态完成必要设置：
    - 快捷部署：填写 Jenkins 地址、用户名与 API Token，并检测连接。
    - 测试用例生成：配置文档 MCP、输出位置、模型和提示词；使用 Codex CLI 时按应用提示完成登录或运行时选择。
    - EIM 监听：进入“连接与运行设置”完成钉钉官方授权并确认群发现与事件能力通过。
@@ -94,7 +96,7 @@ EIM 监听使用固定校验、独立配置目录的 DWS v1.0.60 接收钉钉群
 
 支持项目刷新、单点部署、迭代部署、定时任务和执行状态跟踪。
 
-![ForTest Jenkins 快捷部署界面](png/1.png)
+![ForTest-Fast Jenkins 快捷部署界面](png/1.png)
 
 ### 分步测试用例生成
 
@@ -104,47 +106,47 @@ EIM 监听使用固定校验、独立配置目录的 DWS v1.0.60 接收钉钉群
 
 生成页集中展示在线输出、本地备份、任务队列和回收站入口。
 
-![ForTest 测试用例生成任务界面](png/2-public.png)
+![ForTest-Fast 测试用例生成任务界面](png/2-public.png)
 
 不同处理步骤可分别配置模型、提示词版本和用例组件模板，便于将团队方法沉淀为可复用流程。
 
-![ForTest 测试用例分步配置界面](png/3.png)
+![ForTest-Fast 测试用例分步配置界面](png/3.png)
 
 ### AI 与运行时配置
 
 统一管理模型配置、Codex CLI 来源与版本、模型以及推理参数，并可逐项检测连接状态。
 
-![ForTest AI 与 Codex CLI 配置界面](png/4.png)
+![ForTest-Fast AI 与 Codex CLI 配置界面](png/4.png)
 
 ![按厂商刷新可用模型](png/ai.png)
 
-![ForTest Codex CLI 版本切换配置弹窗](png/8.png)
+![ForTest-Fast Codex CLI 版本切换配置弹窗](png/8.png)
 
 ### EIM 监听
 
 总览集中展示连接边界、运行指标、任务状态与治理操作；任务工作台用于测试规则、发布不可变版本并显式启动。
 
-![ForTest EIM 监听总览](png/7.png)
+![ForTest-Fast EIM 监听总览](png/7.png)
 
 ### 批量任务与应用更新
 
 链接模式支持按行输入多个需求文档地址；任务会按输入顺序创建并启动，输入区可横向和纵向滚动。
 
-![ForTest 多链接批量创建任务界面](png/6.png)
+![ForTest-Fast 多链接批量创建任务界面](png/6.png)
 
 “外观”已合并到“设置”，位于“AI 配置”之后；“其他”页可配置 GitHub 仓库并手动检查或立即安装 Release 更新。
 
-![ForTest 自动更新设置界面](png/5.png)
+![ForTest-Fast 自动更新设置界面](png/5.png)
 
 > 预览图使用演示或脱敏信息。提交 Issue 或截图前，也请移除文档链接、账号、Token、本机路径及业务数据。
 
 ## 当前能力边界
 
 - 仅提供 Windows x64 桌面版本，暂不支持 macOS、Linux、ARM64 或 Web 端。
-- EIM 首版仅支持钉钉。官方 DWS v1.0.60 会按 `isSelfLoop` 过滤当前 OAuth 授权账号本人发送的消息；ForTest 在界面持续明示这一范围，也不会以轮询或私有接口绕过。其他成员和机器人消息正常监听。
+- EIM 首版仅支持钉钉。官方 DWS v1.0.60 会按 `isSelfLoop` 过滤当前 OAuth 授权账号本人发送的消息；ForTest-Fast 在界面持续明示这一范围，也不会以轮询或私有接口绕过。其他成员和机器人消息正常监听。
 - 在线需求文档目前以文档 MCP 工作流为主，其他协作平台尚未作为稳定能力发布。
 - Codex CLI 是当前重点验证的模型调用方式；其他模型或兼容接口应以应用内检测结果为准。
-- ForTest 调用 Jenkins、文档平台和模型服务时，仍受外部服务权限、网络、证书和配额限制。
+- ForTest-Fast 调用 Jenkins、文档平台和模型服务时，仍受外部服务权限、网络、证书和配额限制。
 - 自动生成的测试用例用于辅助分析，发布或执行前仍应由测试人员结合真实需求复核。
 
 ## 目录说明
@@ -186,14 +188,14 @@ powershell -ExecutionPolicy Bypass -File windows_native\build.ps1
 
 ## 源码公开与协作
 
-ForTest 欢迎在明确边界内参与改进：
+ForTest-Fast 欢迎在明确边界内参与改进：
 
 - 使用 [GitHub Issues](https://github.com/wiksongkim-arch/ForTest/issues) 报告可复现的问题或提出建议；请勿附带真实凭据、私有文档或内部服务地址。
 - 提交代码前请阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md) 和 [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)，保持改动聚焦，并补充相应测试与多语言文案。
 - 修改 `README.md` 或 `README.en.md` 时，必须在同一次提交中同步更新另一语言版本，并核对对应语言的界面截图、链接和能力边界。
 - 安全漏洞请按 [`SECURITY.md`](SECURITY.md) 提供的私密渠道报告，不要先在公开 Issue 中披露。
-- Pull Request 和 `main` 分支推送会在 Windows 环境执行隐私门禁及两组回归测试。
+- Pull Request 和 `main`、`fast` 分支推送会在 Windows 环境执行隐私门禁及两组回归测试。
 
 本项目依据 [PolyForm Noncommercial License 1.0.0](LICENSE) 公开源码，允许个人学习、研究、测试及其他非商业用途，也允许在相同非商业边界内修改和分发。任何商业使用、商业集成或以商业目的再分发，均须事先取得 `wiksongkim-arch` 的单独书面许可。第三方依赖、字体、图标和模板仍分别受其自身许可约束。
 
-因此，ForTest 属于 **source-available（源码公开）** 项目，而不是 OSI 定义的开源软件。下载、使用或分发前，请以仓库中的完整 [`LICENSE`](LICENSE) 文本为准。
+因此，ForTest-Fast 属于 **source-available（源码公开）** 项目，而不是 OSI 定义的开源软件。下载、使用或分发前，请以仓库中的完整 [`LICENSE`](LICENSE) 文本为准。
