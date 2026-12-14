@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 from time import monotonic
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+
+from backend.ai.endpoint import normalize_https_base_url
 
 import requests
 import httpx
@@ -122,41 +123,6 @@ def _is_retryable_stage_error(error: Exception) -> bool:
     )
 
 
-def _normalize_https_base_url(value: str) -> str | None:
-    if not isinstance(value, str):
-        return None
-    candidate = value.strip()
-    if (
-        not candidate
-        or "?" in candidate
-        or "#" in candidate
-        or "\\" in candidate
-        or any(ord(character) < 32 for character in candidate)
-    ):
-        return None
-    try:
-        parsed = urlsplit(candidate)
-        hostname = parsed.hostname
-        port = parsed.port
-        if (
-            parsed.scheme.lower() != "https"
-            or not hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            return None
-    except (TypeError, ValueError, UnicodeError):
-        return None
-    authority = f"[{hostname}]" if ":" in hostname else hostname
-    if port is not None:
-        authority = f"{authority}:{port}"
-    return urlunsplit(
-        ("https", authority, parsed.path.rstrip("/"), "", "")
-    )
-
-
 class OpenAICompatibleProvider:
     name = ProviderName.openai_compatible
     runtime_mode = "http"
@@ -169,7 +135,7 @@ class OpenAICompatibleProvider:
         session: Any | None = None,
         request_options: dict[str, object] | None = None,
     ):
-        normalized_base_url = _normalize_https_base_url(settings.base_url)
+        normalized_base_url = normalize_https_base_url(settings.base_url)
         self._base_url = normalized_base_url or ""
         self._base_url_valid = normalized_base_url is not None
         self._model = settings.model

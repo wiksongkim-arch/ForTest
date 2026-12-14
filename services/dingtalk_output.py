@@ -7,7 +7,6 @@ import hashlib
 import io
 import os
 import re
-import shutil
 import time
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
@@ -25,7 +24,6 @@ from services.dingtalk_spreadsheet import DingTalkSpreadSheetMCPService
 from utils.excel_writer import CASE_COLUMNS, ExcelWriter
 
 
-_FIELD_TO_COLUMN = dict(zip(TEST_CASE_FIELDS, CASE_COLUMNS))
 _ROW_PREFIX = re.compile(r"^\[row=\d+\]\s?")
 _INVALID_FILENAME = re.compile(r'[\x00-\x1f\x7f-\x9f<>:"/\\|?*]')
 _WINDOWS_RESERVED = {
@@ -39,7 +37,7 @@ _WINDOWS_RESERVED = {
 _FORMULA_AFTER_PREFIX = re.compile(
     r"^[\s\x00-\x1f\x7f-\x9f]*[=+\-@]"
 )
-_DINGTALK_LITERAL_TRANSLATION = str.maketrans({"\uffe5": "\u00a5"})
+_UNSAFE_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _OUTPUT_CLEAR_RANGE = "A:Z"
 
 
@@ -47,16 +45,8 @@ def neutralize_spreadsheet_formula(value: str) -> str:
     """保留原文，同时阻止 CSV、XLSX 和在线表格解释公式前缀。"""
 
     formula_risk = _FORMULA_AFTER_PREFIX.match(value) is not None
-    excel_safe = "".join(
-        f"\\x{codepoint:02x}"
-        if (
-            codepoint < 32 and character not in {"\t", "\n"}
-        )
-        or 0x7F <= codepoint <= 0x9F
-        else character
-        for character in value
-        for codepoint in [ord(character)]
-    )
+    # 只有实际出现的控制字符才需要转义，保留制表符、换行与公式防护。
+    excel_safe = _UNSAFE_CONTROLS.sub(lambda match: f"\\x{ord(match[0]):02x}", value)
     return "'" + excel_safe if formula_risk else excel_safe
 
 
@@ -90,6 +80,46 @@ class DingTalkOutputError(OutputWriteError):
 
 class LocalOutputError(OutputWriteError):
     """本地模板输出失败，不在错误中暴露用户文件路径。"""
+
+
+def _atomic_workbook(
+    output_path: Path, save: Callable[[Path], None], safe_title: str | None = None,
+) -> Path:
+    """先完整写入临时文件，业务导出在发布时再次选名，调用方获取实际落盘路径。"""
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_name(f".{output_path.stem}.{uuid4().hex}.tmp{output_path.suffix}")
+
+    def lock_for(path: Path) -> FileLock:
+        # 与常规版共用目标锁，拒绝链接重定向锁文件。
+        lock = path.with_suffix(path.suffix + ".lock")
+        if lock.is_symlink():
+            raise LocalOutputError(None, None, "本地输出锁路径无效")
+        return FileLock(str(lock))
+
+    try:
+        if safe_title is None:
+            # 显式指定固定路径的内部备份仍串行、原子地更新同一个文件。
+            with lock_for(output_path):
+                save(temporary)
+                os.replace(temporary, output_path)
+            return output_path
+
+        save(temporary)
+        while True:
+            with lock_for(output_path):
+                # Windows 重命名和 POSIX 硬链接都拒绝覆盖已有目标，兼容锁外创建的文件。
+                try:
+                    if os.name == "nt":
+                        os.rename(temporary, output_path)
+                    else:
+                        os.link(temporary, output_path)
+                    return output_path
+                except FileExistsError:
+                    pass
+            output_path = DingTalkOutputWriter._local_output_path(output_path.parent, safe_title)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 class DingTalkOutputWriter:
@@ -203,7 +233,7 @@ class DingTalkOutputWriter:
                 local_output_dir,
                 safe_title,
             )
-            self._write_local_backup(output_path, safe_cases)
+            output_path = self._write_local_backup(output_path, safe_cases, safe_title)
         except Exception as exc:
             return OutputWriteResult(
                 dingtalk_doc_url=doc_url,
@@ -264,7 +294,7 @@ class DingTalkOutputWriter:
             title = self.document_service.get_document_name(node_id)
             safe_title = self._safe_output_title(title)
             output_path = self._local_output_path(local_output_dir, safe_title)
-            self._write_local_backup(output_path, safe_cases)
+            output_path = self._write_local_backup(output_path, safe_cases, safe_title)
         except Exception as exc:
             return OutputWriteResult(
                 dingtalk_doc_url=self._document_url(node_id),
@@ -283,22 +313,16 @@ class DingTalkOutputWriter:
         self,
         output_path: Path,
         cases: Sequence[Mapping[str, Any]],
-    ) -> None:
+        safe_title: str | None = None,
+    ) -> Path:
         """串行且原子地写本地备份，避免同名并行任务相互截断。"""
 
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = output_path.with_suffix(output_path.suffix + ".lock")
-        temporary = output_path.with_name(
-            f".{output_path.stem}.{uuid4().hex}.tmp{output_path.suffix}"
-        )
-        with FileLock(str(lock_path)):
-            try:
-                local_writer = self.excel_writer_factory()
-                local_writer.add_test_cases(list(cases))
-                local_writer.write_to_excel(str(temporary))
-                os.replace(temporary, output_path)
-            finally:
-                temporary.unlink(missing_ok=True)
+        def save(temporary: Path) -> None:
+            writer = self.excel_writer_factory()
+            writer.add_test_cases(list(cases))
+            writer.write_to_excel(str(temporary))
+
+        return _atomic_workbook(output_path, save, safe_title)
 
     def _poll_for_verified_readback(
         self,
@@ -442,7 +466,7 @@ class DingTalkOutputWriter:
                 # to U+00A5 on every write path.  Canonicalize before both
                 # remote and local output so verification and backups retain
                 # one deterministic literal representation.
-                text = text.translate(_DINGTALK_LITERAL_TRANSLATION)
+                text = text.replace("\uffe5", "\u00a5")
                 row[field] = neutralize_spreadsheet_formula(text)
             normalized.append(row)
         return normalized
@@ -553,19 +577,16 @@ class DingTalkOutputWriter:
         safe_title: str,
     ) -> Path:
         root = Path(local_output_dir).expanduser().resolve()
-        destination = (root / f"{safe_title}.xlsx").resolve()
-        if destination.parent != root:
-            raise DingTalkOutputError(
-                None,
-                None,
-                "本地输出路径越界",
-            )
-        # 已有文件可能是需求原件或历史结果；自动递增名称，绝不覆盖。
-        index = 2
-        while destination.exists():
-            destination = (root / f"{safe_title}-{index}.xlsx").resolve()
+        index = 1
+        while True:
+            suffix = "" if index == 1 else f"-{index}"
+            destination = root / f"{safe_title}{suffix}.xlsx"
+            # 逐个验证递增候选。链接（包括断链）视为已占用，绝不沿链接写出。
+            if destination.parent != root:
+                raise DingTalkOutputError(None, None, "本地输出路径越界")
+            if not os.path.lexists(destination):
+                return destination
             index += 1
-        return destination
 
     @staticmethod
     def _node_id(node: Mapping[str, Any]) -> str | None:
@@ -633,7 +654,7 @@ class LocalTemplateOutputWriter:
         if output_path == self.template_path:
             raise LocalOutputError(None, None, "本地输出路径不能覆盖模板")
         try:
-            self._write_from_template(output_path, safe_cases)
+            output_path = self._write_from_template(output_path, safe_cases, safe_title)
         except OutputWriteError:
             raise
         except Exception as exc:
@@ -652,42 +673,51 @@ class LocalTemplateOutputWriter:
         self,
         output_path: Path,
         cases: Sequence[Mapping[str, str]],
-    ) -> None:
-        """复制完整工作簿后原子写入首个十一列表，保留其它说明工作表。"""
+        safe_title: str,
+    ) -> Path:
+        """只读入原始模板，完整工作簿另存到临时文件，保留所有说明页。"""
 
         from openpyxl import load_workbook
 
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = output_path.with_suffix(output_path.suffix + ".lock")
-        temporary = output_path.with_name(
-            f".{output_path.stem}.{uuid4().hex}.tmp{output_path.suffix}"
-        )
-        with FileLock(str(lock_path)):
+        def save(temporary: Path) -> None:
+            workbook = load_workbook(self.template_path)
             try:
-                shutil.copyfile(self.template_path, temporary)
-                workbook = load_workbook(temporary)
-                try:
-                    sheet = self._case_sheet(workbook.worksheets)
-                    original_max_row = max(2, int(sheet.max_row or 2))
-                    target_max_row = max(original_max_row, len(cases) + 1)
-                    for row_index in range(2, target_max_row + 1):
-                        for column_index in range(1, len(CASE_COLUMNS) + 1):
-                            sheet.cell(row_index, column_index).value = None
-
-                    for row_index, case in enumerate(cases, start=2):
-                        if row_index > original_max_row:
-                            self._copy_row_style(sheet, 2, row_index)
-                        for column_index, field in enumerate(
-                            TEST_CASE_FIELDS,
-                            start=1,
-                        ):
-                            sheet.cell(row_index, column_index).value = case[field]
-                    workbook.save(temporary)
-                finally:
-                    workbook.close()
-                os.replace(temporary, output_path)
+                sheet = self._case_sheet(workbook.worksheets)
+                self._replace_cases(sheet, cases)
+                workbook.save(temporary)
             finally:
-                temporary.unlink(missing_ok=True)
+                workbook.close()
+
+        return _atomic_workbook(output_path, save, safe_title)
+
+    @staticmethod
+    def _replace_cases(sheet, cases: Sequence[Mapping[str, str]]) -> None:
+        """只清除未被新用例覆盖的模板旧值，不把稀疏工作表扩成完整矩形。"""
+
+        original_max_row = max(2, sheet.max_row)
+        columns = len(CASE_COLUMNS)
+        # openpyxl 的 iter_rows 会创建每个空白单元格，远处一个带格式的行就可能
+        # 产生数百万个空对象。直接遍历已加载的单元格，不增删工作表内部索引。
+        last_row = len(cases) + 1
+        if original_max_row > last_row:
+            for (row, col), cell in sheet._cells.items():
+                if row > last_row and col <= columns and cell.value is not None:
+                    cell.value = None
+
+        # 样式数组已包含数字格式；逐格复制，不让新增行之间共享可变样式。
+        styles = []
+        if last_row > original_max_row:
+            styles = [sheet.cell(2, col)._style for col in range(1, columns + 1)]
+        source_row = sheet.row_dimensions.get(2)
+        for row, case in enumerate(cases, start=2):
+            extend = row > original_max_row
+            if extend and source_row is not None:
+                sheet.row_dimensions[row].height = source_row.height
+            for col, key in enumerate(TEST_CASE_FIELDS, start=1):
+                cell = sheet.cell(row, col)
+                if extend and styles[col - 1] is not None:
+                    cell._style = copy(styles[col - 1])
+                cell.value = case[key]
 
     @staticmethod
     def _case_sheet(worksheets):
@@ -700,22 +730,6 @@ class LocalTemplateOutputWriter:
             if actual == expected:
                 return sheet
         raise LocalOutputError(None, None, "本地输出模板表头不符合十一列契约")
-
-    @staticmethod
-    def _copy_row_style(sheet, source_row: int, target_row: int) -> None:
-        """超出预置空白行时复制样式，避免大批量用例突然失去格式。"""
-
-        if source_row in sheet.row_dimensions:
-            sheet.row_dimensions[target_row].height = sheet.row_dimensions[
-                source_row
-            ].height
-        for column in range(1, len(CASE_COLUMNS) + 1):
-            source = sheet.cell(source_row, column)
-            target = sheet.cell(target_row, column)
-            if source.has_style:
-                target._style = copy(source._style)
-            if source.number_format:
-                target.number_format = source.number_format
 
 
 __all__ = [

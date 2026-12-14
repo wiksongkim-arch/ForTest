@@ -3,8 +3,10 @@ Excel 写入工具 - 将测试用例写入 Excel 文件
 """
 import os
 from typing import Dict, Any, List
-from datetime import datetime
+from copy import copy
 import shutil
+
+from backend.ai.types import TEST_CASE_FIELDS
 
 
 CASE_COLUMNS = [
@@ -20,6 +22,11 @@ CASE_COLUMNS = [
     "用例编号",
     "执行状态",
 ]
+
+
+# 列标题、字段和宽度只对齐一次，沿用生成与在线输出的十一列契约。
+_COLUMN_KEYS = dict(zip(CASE_COLUMNS, TEST_CASE_FIELDS, strict=True))
+_COLUMN_WIDTHS = dict(zip(CASE_COLUMNS, (20, 30, 40, 50, 40, 10, 15, 15, 30, 15, 15), strict=True))
 
 
 class ExcelWriter:
@@ -72,66 +79,29 @@ class ExcelWriter:
             cell.fill = header_fill
             cell.alignment = header_alignment
 
-        # 设置边框
-        thin_border = Border(
-            left=Side(style='thin'),
-            right=Side(style='thin'),
-            top=Side(style='thin'),
-            bottom=Side(style='thin')
-        )
-
-        # 写入数据
+        # 使用同一工作簿中的示例单元格注册样式，避免对每格反复构造并查找
+        # 相同的 Alignment、Border。赋值前复制，使日期自动格式不影响后续单元格。
+        side = Side(style="thin")
+        sample = openpyxl.cell.cell.Cell(ws, row=2, column=1)
+        sample.alignment = Alignment(vertical="top", wrap_text=True)
+        sample.border = Border(left=side, right=side, top=side, bottom=side)
+        keys = [self._column_to_key(column) for column in self.COLUMNS]
         for row_idx, case in enumerate(self.test_cases, start=2):
-            for col_idx, column_key in enumerate(self.COLUMNS, start=1):
-                # 将驼峰命名转换为下划线命名来匹配 case 字典的 key
-                key = self._column_to_key(column_key)
+            for col_idx, key in enumerate(keys, start=1):
                 value = case.get(key, "")
-                # 处理列表类型的值，转换为换行分隔的字符串
-                if isinstance(value, list):
-                    value = "\n".join(str(v) for v in value)
-                cell = ws.cell(row=row_idx, column=col_idx, value=value)
-                cell.alignment = Alignment(vertical="top", wrap_text=True)
-                cell.border = thin_border
+                cell = ws.cell(row_idx, col_idx)
+                cell._style = copy(sample._style)
+                cell.value = "\n".join(map(str, value)) if isinstance(value, list) else value
 
-        # 设置列宽
-        column_widths = {
-            "所属模块": 20,
-            "用例名称": 30,
-            "前置条件": 40,
-            "测试步骤": 50,
-            "预期结果": 40,
-            "优先级": 10,
-            "用例类型": 15,
-            "适用阶段": 15,
-            "备注": 30,
-            "用例编号": 15,
-            "执行状态": 15,
-        }
-        for col_idx, column_name in enumerate(self.COLUMNS, start=1):
-            width = column_widths.get(column_name, 20)
-            col_letter = openpyxl.utils.get_column_letter(col_idx)
-            ws.column_dimensions[col_letter].width = width
-
-        # 保存文件
+        for index, name in enumerate(self.COLUMNS, start=1):
+            letter = openpyxl.utils.get_column_letter(index)
+            ws.column_dimensions[letter].width = _COLUMN_WIDTHS.get(name, 20)
         wb.save(file_path)
 
     def _column_to_key(self, column_name: str) -> str:
-        """将列名转换为 case 字典的 key"""
-        # 简单的映射关系
-        mapping = {
-            "所属模块": "module",
-            "用例名称": "case_name",
-            "前置条件": "prerequisite",
-            "测试步骤": "test_steps",
-            "预期结果": "expected_result",
-            "优先级": "priority",
-            "用例类型": "case_type",
-            "适用阶段": "applicable_phase",
-            "备注": "remark",
-            "用例编号": "case_id",
-            "执行状态": "execution",
-        }
-        return mapping.get(column_name, column_name)
+        """自定义列没有注册映射时仍使用列名本身。"""
+
+        return _COLUMN_KEYS.get(column_name, column_name)
 
 
 def copy_template_and_write(

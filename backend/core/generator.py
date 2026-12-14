@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Container
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +55,8 @@ _HTML_IMAGE_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 _SECTION_GROUP_MAX_CHARS = 12_000
 _SECTION_GROUP_MAX_IMAGES = 5
 _SECTION_GROUP_MAX_REQUIREMENT_LINES = 24
+_REQUIREMENT_CHARACTER = re.compile(r"[^\s|:#*`_-]")
+_CASE_FIELDS = frozenset(TEST_CASE_FIELDS)
 
 
 class GenerationCancelledError(RuntimeError):
@@ -140,37 +143,21 @@ class TestCaseGenerator:
             self._notify(document_name_callback, document_name)
             template = self._load_template()
             self._raise_if_cancelled()
-            sections = self._sections_for_document(
+            prepared_sections = self._prepare_sections(
                 document.text,
                 document_name,
                 document.images,
             )
-            if not sections:
-                sections = [
-                    {
-                        "title": document_name or "通用模块",
-                        "content": document.text,
-                        "level": 0,
-                    }
-                ]
-
-            prepared_sections = [
-                (
-                    section,
-                    self._section_image_urls(
-                        section,
-                        tuple(section.get("_document_images", ())),
-                    ),
-                )
-                for section in sections
-            ]
+            if not prepared_sections:
+                empty = {"title": document_name or "通用模块", "content": document.text, "level": 0}
+                prepared_sections = [(empty, self._section_image_urls(empty, ()))]
             for index, (section, section_images) in enumerate(
                 prepared_sections,
                 start=1,
             ):
                 self._raise_if_cancelled()
                 self.total_sections += 1
-                progress = f"[{index}/{len(sections)}] 区块: {section['title'][:30]}"
+                progress = f"[{index}/{len(prepared_sections)}] 区块: {section['title'][:30]}"
                 self.add_log(progress)
                 self._notify(progress_callback, progress)
                 generated = self._process_section(
@@ -184,7 +171,7 @@ class TestCaseGenerator:
                 self._notify_completed(
                     completed_block_callback,
                     index,
-                    len(sections),
+                    len(prepared_sections),
                 )
 
             test_cases = self._normalize_and_number(test_cases)
@@ -252,7 +239,7 @@ class TestCaseGenerator:
             return {
                 "field_specs": dict(field_specs),
                 "components": {
-                    str(name): list(items)
+                    name: [item for item in items if isinstance(item, dict)]
                     for name, items in components.items()
                     if isinstance(name, str) and isinstance(items, list)
                 },
@@ -291,11 +278,9 @@ class TestCaseGenerator:
             section_content=str(section.get("content", "")),
             images=local_images,
             component_names=tuple(components),
-            field_specs=dict(template["field_specs"]),
-            component_templates={
-                name: [dict(item) for item in items if isinstance(item, dict)]
-                for name, items in components.items()
-            },
+            # SectionAIRequest 会深度冻结输入，避免在每个区块创建两份模板副本。
+            field_specs=template["field_specs"],
+            component_templates=components,
             prompts=prompts,
             output_schema=CASE_OUTPUT_SCHEMA,
         )
@@ -312,7 +297,7 @@ class TestCaseGenerator:
 
         self._raise_if_cancelled()
 
-        reason = self._invalid_result_reason(result, set(components))
+        reason = self._invalid_result_reason(result, components.keys())
         if reason:
             return self._fallback_for_section(section, reason)
 
@@ -352,7 +337,7 @@ class TestCaseGenerator:
     def _invalid_result_reason(
         self,
         result: object,
-        known_components: set[str],
+        known_components: Container[str],
     ) -> str | None:
         if not isinstance(result, SectionAIResult):
             return "AI Provider 返回类型无效"
@@ -418,10 +403,9 @@ class TestCaseGenerator:
 
     @staticmethod
     def _is_valid_case(case: object) -> bool:
-        expected_fields = set(TEST_CASE_FIELDS)
         return (
             isinstance(case, Mapping)
-            and set(case) == expected_fields
+            and set(case) == _CASE_FIELDS
             and all(
                 value is None
                 or isinstance(value, (str, int, float, bool))
@@ -567,6 +551,8 @@ class TestCaseGenerator:
 
     @classmethod
     def _extract_images_from_text(cls, text: str) -> list[str]:
+        if "![" not in text and "<" not in text:
+            return []
         markdown = [
             match.group("angle") or match.group("plain")
             for match in _MARKDOWN_IMAGE.finditer(text)
@@ -603,25 +589,45 @@ class TestCaseGenerator:
         document_name: str,
         document_images: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
+        """保留原有区块字典接口，不把图片地址写入正文。"""
+
+        return [section for section, _ in cls._prepare_sections(text, document_name, document_images)]
+
+    @classmethod
+    def _prepare_sections(
+        cls, text: str, document_name: str, document_images: tuple[str, ...],
+    ) -> list[tuple[dict[str, Any], tuple[str, ...]]]:
+        """每个区块只提取一次内联图片，发起首个模型请求前先验证完整文档。"""
+
         preamble, sections = cls._split_lossless_by_headers(text)
         if sections:
             groups = cls._split_heading_sections(sections, preamble)
         elif preamble:
-            groups = cls._coalesce_nested_sections(
-                [
-                    {
-                        "title": document_name or "通用模块",
-                        "content": preamble,
-                        "level": 0,
-                    }
-                ]
-            )
+            groups = cls._chunk_lines(document_name or "通用模块", preamble, 0)
         else:
             groups = []
-        return cls._allocate_document_images(
-            groups,
-            document_images,
-        )
+        prepared = [(group, cls._section_image_urls(group, ())) for group in groups]
+        if not document_images:
+            return prepared
+
+        inline = {url for _, urls in prepared for url in urls}
+        pending = tuple(dict.fromkeys(
+            url for url in document_images if isinstance(url, str) and url and url not in inline
+        ))
+        cursor = 0
+        for index, (group, urls) in enumerate(prepared):
+            if cursor == len(pending):
+                break
+            extra = pending[cursor:cursor + _SECTION_GROUP_MAX_IMAGES - len(urls)]
+            if extra:
+                group["_document_images"] = extra
+                prepared[index] = (group, urls + extra)
+                cursor += len(extra)
+        for start in range(cursor, len(pending), _SECTION_GROUP_MAX_IMAGES):
+            extra = pending[start:start + _SECTION_GROUP_MAX_IMAGES]
+            group = {"title": "补充图片", "content": "", "level": 0, "_document_images": extra}
+            prepared.append((group, extra))
+        return prepared
 
     @staticmethod
     def _split_lossless_by_headers(
@@ -629,39 +635,21 @@ class TestCaseGenerator:
         min_level: int = 1,
         max_level: int = 6,
     ) -> tuple[str, list[dict[str, Any]]]:
-        preamble: list[str] = []
-        sections: list[dict[str, Any]] = []
-        current_title: str | None = None
-        current_content: list[str] = []
-        current_level = 0
-
+        # 保留标题前的内容和空标题区块，连续行仅在区块结束时合并。
+        sections = []
+        lines = preamble = []
         for line in text.splitlines():
-            match = re.match(r"^(#{1,6})\s+(.+)$", line.strip())
-            if match and min_level <= len(match.group(1)) <= max_level:
-                if current_title is not None:
-                    sections.append(
-                        {
-                            "title": current_title,
-                            "content": "\n".join(current_content).strip(),
-                            "level": current_level,
-                        }
-                    )
-                current_title = match.group(2).strip()
-                current_level = len(match.group(1))
-                current_content = []
-            elif current_title is None:
-                preamble.append(line)
+            stripped = line.strip()
+            match = re.match(r"^(#{1,6})\s+(.+)$", stripped) if stripped.startswith("#") else None
+            if match and min_level <= len(match[1]) <= max_level:
+                if sections:
+                    sections[-1]["content"] = "\n".join(lines).strip()
+                sections.append({"title": match[2].strip(), "level": len(match[1])})
+                lines = []
             else:
-                current_content.append(line)
-
-        if current_title is not None:
-            sections.append(
-                {
-                    "title": current_title,
-                    "content": "\n".join(current_content).strip(),
-                    "level": current_level,
-                }
-            )
+                lines.append(line)
+        if sections:
+            sections[-1]["content"] = "\n".join(lines).strip()
         return "\n".join(preamble).strip(), sections
 
     @classmethod
@@ -681,116 +669,89 @@ class TestCaseGenerator:
         sections: list[dict[str, Any]],
         preamble: str = "",
     ) -> list[dict[str, Any]]:
-        """Keep every Markdown heading as an independently testable unit.
+        """保留标题层级、开头说明和标题中的图片，每个标题都独立生成。"""
 
-        Heading paths retain parent context, while large or image-heavy bodies
-        are split only at Markdown line boundaries.  This avoids collapsing a
-        complete PRD under its shallowest headings and losing module detail.
-        """
-
-        groups: list[dict[str, Any]] = []
-        heading_stack: list[tuple[int, str]] = []
-        preamble_attached = False
-
+        groups = []
+        stack: list[tuple[int, str]] = []
         for section in sections:
-            raw_title = str(section.get("title", ""))
+            title = str(section.get("title", ""))
             level = max(1, min(6, int(section.get("level", 1))))
-            clean_title = cls._clean_heading(raw_title)
-            while heading_stack and heading_stack[-1][0] >= level:
-                heading_stack.pop()
-            heading_stack.append((level, clean_title))
-            path_title = " > ".join(title for _, title in heading_stack)
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, cls._clean_heading(title)))
+            path = " > ".join(name for _, name in stack)
             content = str(section.get("content", ""))
-            if not preamble_attached and preamble:
+            if preamble:
                 content = f"{preamble}\n\n{content}" if content else preamble
-                preamble_attached = True
+                preamble = ""
+            groups.extend(cls._chunk_lines(path, content, level, tuple(cls._extract_images_from_text(title))))
+        return groups
 
-            heading_images = tuple(cls._extract_images_from_text(raw_title))
-            current_title = path_title
-            current_lines: list[str] = []
-            current_images = set(heading_images)
-            current_requirement_lines = 0
-            first_chunk = True
+    @classmethod
+    def _chunk_lines(
+        cls, title: str, content: str, level: int, heading_images: tuple[str, ...] = (),
+    ) -> list[dict[str, Any]]:
+        """按整行检查字符和图片预算。无标题文档沿用原来的空白及不限需求行数的规则。"""
 
-            if (
-                cls._group_char_count(current_title, "", False)
-                > _SECTION_GROUP_MAX_CHARS
-                or len(current_images) > _SECTION_GROUP_MAX_IMAGES
-            ):
-                raise ValueError("AI section heading exceeds safe limits")
+        groups = []
+        chunk_title = title
+        images = set(heading_images if level else cls._extract_images_from_text(title))
+        if len(title) > _SECTION_GROUP_MAX_CHARS or len(images) > _SECTION_GROUP_MAX_IMAGES:
+            raise ValueError("AI section heading exceeds safe limits")
+        lines = []
+        raw_size = trimmed_size = requirements = 0
 
-            def emit_chunk() -> None:
-                nonlocal current_lines, current_images
-                nonlocal current_requirement_lines, first_chunk
-                payload: dict[str, Any] = {
-                    "title": current_title,
-                    "content": "\n".join(current_lines).strip(),
-                    "level": level,
-                }
-                if first_chunk and heading_images:
-                    payload["_heading_images"] = heading_images
-                groups.append(payload)
-                first_chunk = False
-                current_lines = []
-                current_images = set()
-                current_requirement_lines = 0
+        def emit() -> None:
+            body = "\n".join(lines)
+            group = {"title": chunk_title, "content": body.strip() if level else body, "level": level}
+            if not groups and heading_images:
+                group["_heading_images"] = heading_images
+            groups.append(group)
 
-            source_lines = content.splitlines()
-            if not source_lines:
-                emit_chunk()
+        for line in content.splitlines():
+            # 有标题时尾部空行不增加已用预算，只有下一行非空时才计入正文长度。
+            if level and not line:
+                lines.append(line)
+                if raw_size:
+                    raw_size += 1
                 continue
-
-            for line in source_lines:
-                line_images = set(cls._extract_images_from_text(line))
-                visible_line = _MARKDOWN_IMAGE.sub("", line)
-                visible_line = _HTML_IMAGE_TAG.sub("", visible_line)
-                is_requirement_line = bool(
-                    re.sub(r"[\s|:#*`_-]", "", visible_line)
-                )
-                candidate_lines = [*current_lines, line]
-                candidate_content = "\n".join(candidate_lines).strip()
-                candidate_images = current_images | line_images
-                candidate_requirement_lines = (
-                    current_requirement_lines + int(is_requirement_line)
-                )
-                fits = (
-                    cls._group_char_count(
-                        current_title,
-                        candidate_content,
-                        bool(candidate_content),
-                    )
-                    <= _SECTION_GROUP_MAX_CHARS
-                    and len(candidate_images) <= _SECTION_GROUP_MAX_IMAGES
-                    and candidate_requirement_lines
-                    <= _SECTION_GROUP_MAX_REQUIREMENT_LINES
-                )
-                if not fits and current_lines:
-                    emit_chunk()
-                    current_title = cls._continuation_title(path_title)
-                    candidate_lines = [line]
-                    candidate_content = line.strip()
-                    candidate_images = line_images
-                    candidate_requirement_lines = int(is_requirement_line)
-                    fits = (
-                        cls._group_char_count(
-                            current_title,
-                            candidate_content,
-                            bool(candidate_content),
-                        )
-                        <= _SECTION_GROUP_MAX_CHARS
-                        and len(candidate_images)
-                        <= _SECTION_GROUP_MAX_IMAGES
-                        and candidate_requirement_lines
-                        <= _SECTION_GROUP_MAX_REQUIREMENT_LINES
-                    )
-                if not fits:
+            line_images = ()
+            visible = line
+            if "![" in line or "<" in line:
+                line_images = cls._extract_images_from_text(line)
+                if level:
+                    visible = _HTML_IMAGE_TAG.sub("", _MARKDOWN_IMAGE.sub("", line))
+            requirement = bool(level and _REQUIREMENT_CHARACTER.search(visible))
+            # 有标题的区块按 join 后再 strip 的长度判断。只记录首个非空字符到末尾
+            # 的原长和去掉尾空白的长度，避免对每一行复制、拼接、扫描整个前缀。
+            for attempt in range(2):
+                if not level:
+                    size = trimmed = raw_size + bool(lines) + len(line)
+                elif not raw_size:
+                    left = line.lstrip()
+                    size, trimmed = len(left), len(left.rstrip())
+                else:
+                    size = raw_size + 1 + len(line)
+                    right = line.rstrip()
+                    trimmed = raw_size + 1 + len(right) if right else trimmed_size
+                if (
+                    len(chunk_title) + (not level or bool(trimmed)) + trimmed <= _SECTION_GROUP_MAX_CHARS
+                    and requirements + requirement <= _SECTION_GROUP_MAX_REQUIREMENT_LINES
+                    and (not line_images or len(images.union(line_images)) <= _SECTION_GROUP_MAX_IMAGES)
+                ):
+                    break
+                if attempt or (level and not lines):
                     raise ValueError("AI section line exceeds safe limits")
-                current_lines = candidate_lines
-                current_images = candidate_images
-                current_requirement_lines = candidate_requirement_lines
-
-            emit_chunk()
-
+                emit()
+                chunk_title = cls._continuation_title(title)
+                images = set() if level else set(cls._extract_images_from_text(chunk_title))
+                lines = []
+                raw_size = trimmed_size = requirements = 0
+            lines.append(line)
+            raw_size, trimmed_size = size, trimmed
+            images.update(line_images)
+            requirements += requirement
+        emit()
         return groups
 
     @classmethod
@@ -808,252 +769,15 @@ class TestCaseGenerator:
         return len(title) + (1 if has_lines else 0) + len(content)
 
     @classmethod
-    def _coalesce_nested_sections(
-        cls,
-        sections: list[dict[str, Any]],
-        preamble: str = "",
-    ) -> list[dict[str, Any]]:
-        shallowest_level = min(int(section["level"]) for section in sections)
-        groups: list[dict[str, Any]] = []
-        root_title = ""
-        root_level = shallowest_level
-        group_title = ""
-        group_content = ""
-        group_has_lines = False
-        group_active = False
-        image_urls: set[str] = set()
-
-        def emit_group() -> None:
-            nonlocal group_active, group_content, group_has_lines
-            if not group_active:
-                return
-            groups.append(
-                {
-                    "title": group_title,
-                    "content": group_content,
-                    "level": root_level,
-                }
-            )
-            group_active = False
-            group_content = ""
-            group_has_lines = False
-            image_urls.clear()
-
-        def start_group(title: str) -> None:
-            nonlocal group_active, group_title
-            nonlocal group_content, group_has_lines
-            group_title = title
-            group_content = ""
-            group_has_lines = False
-            image_urls.clear()
-            image_urls.update(cls._extract_images_from_text(title))
-            if (
-                cls._group_char_count(title, "", False)
-                > _SECTION_GROUP_MAX_CHARS
-                or len(image_urls) > _SECTION_GROUP_MAX_IMAGES
-            ):
-                raise ValueError("AI section heading exceeds safe limits")
-            group_active = True
-
-        def append_line(
-            line: str,
-            separator: str,
-            context_title: str,
-        ) -> None:
-            nonlocal group_content, group_has_lines
-            actual_separator = separator if group_has_lines else ""
-            candidate_content = f"{group_content}{actual_separator}{line}"
-            line_images = set(cls._extract_images_from_text(line))
-            candidate_images = image_urls | line_images
-            fits = (
-                cls._group_char_count(group_title, candidate_content, True)
-                <= _SECTION_GROUP_MAX_CHARS
-                and len(candidate_images) <= _SECTION_GROUP_MAX_IMAGES
-            )
-            if not fits:
-                emit_group()
-                start_group(cls._continuation_title(context_title))
-                candidate_content = line
-                candidate_images = image_urls | line_images
-                fits = (
-                    cls._group_char_count(
-                        group_title,
-                        candidate_content,
-                        True,
-                    )
-                    <= _SECTION_GROUP_MAX_CHARS
-                    and len(candidate_images) <= _SECTION_GROUP_MAX_IMAGES
-                )
-                if not fits:
-                    raise ValueError("AI section line exceeds safe limits")
-            group_content = candidate_content
-            group_has_lines = True
-            image_urls.update(line_images)
-
-        preamble_attached = False
-        for section in sections:
-            title = str(section["title"])
-            content = str(section["content"])
-            level = int(section["level"])
-            starts_root = level == shallowest_level or not group_active
-            preamble_before_body = False
-            if starts_root:
-                emit_group()
-                root_title = title
-                root_level = level
-                start_group(root_title)
-                if not preamble_attached:
-                    for line in preamble.splitlines():
-                        append_line(line, "\n", root_title)
-                    preamble_attached = True
-                    preamble_before_body = bool(preamble)
-            else:
-                section_lines = [
-                    f"{'#' * level} {title}",
-                    *content.splitlines(),
-                ]
-                rendered_section = "\n".join(section_lines)
-                section_images = set(
-                    cls._extract_images_from_text(rendered_section)
-                )
-                candidate_separator = "\n\n" if group_has_lines else ""
-                candidate_content = (
-                    f"{group_content}{candidate_separator}{rendered_section}"
-                )
-                candidate_fits = (
-                    cls._group_char_count(
-                        group_title,
-                        candidate_content,
-                        True,
-                    )
-                    <= _SECTION_GROUP_MAX_CHARS
-                    and len(image_urls | section_images)
-                    <= _SECTION_GROUP_MAX_IMAGES
-                )
-                continuation = cls._continuation_title(title)
-                section_fits_fresh = (
-                    cls._group_char_count(
-                        continuation,
-                        rendered_section,
-                        True,
-                    )
-                    <= _SECTION_GROUP_MAX_CHARS
-                    and len(
-                        set(cls._extract_images_from_text(continuation))
-                        | section_images
-                    )
-                    <= _SECTION_GROUP_MAX_IMAGES
-                )
-                if not candidate_fits and section_fits_fresh:
-                    emit_group()
-                    start_group(continuation)
-                append_line(
-                    f"{'#' * level} {title}",
-                    "\n\n",
-                    title,
-                )
-
-            for index, line in enumerate(content.splitlines()):
-                separator = "\n"
-                if preamble_before_body and index == 0:
-                    separator = "\n\n"
-                append_line(line, separator, title)
-
-        emit_group()
-        return groups
-
-    @classmethod
-    def _allocate_document_images(
-        cls,
-        sections: list[dict[str, Any]],
-        document_images: tuple[str, ...],
-    ) -> list[dict[str, Any]]:
-        allocated = [dict(section) for section in sections]
-        inline_seen: set[str] = set()
-        for section in allocated:
-            inline_seen.update(
-                cls._section_image_urls(section, ())
-            )
-
-        ordered_document_images = list(
-            dict.fromkeys(
-                image
-                for image in document_images
-                if isinstance(image, str) and image
-            )
-        )
-        pending = [
-            image for image in ordered_document_images if image not in inline_seen
-        ]
-        cursor = 0
-        for section in allocated:
-            inline = cls._section_image_urls(section, ())
-            capacity = _SECTION_GROUP_MAX_IMAGES - len(inline)
-            assigned = tuple(pending[cursor : cursor + capacity])
-            cursor += len(assigned)
-            if assigned:
-                section["_document_images"] = assigned
-
-        while cursor < len(pending):
-            assigned = tuple(
-                pending[cursor : cursor + _SECTION_GROUP_MAX_IMAGES]
-            )
-            cursor += len(assigned)
-            allocated.append(
-                {
-                    "title": "补充图片",
-                    "content": "",
-                    "level": 0,
-                    "_document_images": assigned,
-                }
-            )
-
-        for section in allocated:
-            cls._section_image_urls(
-                section,
-                tuple(section.get("_document_images", ())),
-            )
-        return allocated
-
-    @staticmethod
     def _split_by_headers(
-        text: str,
-        min_level: int = 1,
-        max_level: int = 6,
+        cls, text: str, min_level: int = 1, max_level: int = 6,
     ) -> list[dict[str, Any]]:
-        sections: list[dict[str, Any]] = []
-        current_title = ""
-        current_content: list[str] = []
-        current_level = 0
-        for line in text.splitlines():
-            match = re.match(r"^(#{1,6})\s+(.+)$", line.strip())
-            if match and min_level <= len(match.group(1)) <= max_level:
-                if current_title:
-                    content = "\n".join(current_content).strip()
-                    if content:
-                        sections.append(
-                            {
-                                "title": current_title,
-                                "content": content,
-                                "level": current_level,
-                            }
-                        )
-                current_title = re.sub(r"<[^>]+>", "", match.group(2)).strip()
-                current_level = len(match.group(1))
-                current_content = []
-            else:
-                current_content.append(line)
-        if current_title:
-            content = "\n".join(current_content).strip()
-            if content:
-                sections.append(
-                    {
-                        "title": current_title,
-                        "content": content,
-                        "level": current_level,
-                    }
-                )
-        return sections
+        """旧入口忽略开头说明和空区块，标题只去掉 HTML 标签。"""
+
+        _, sections = cls._split_lossless_by_headers(text, min_level, max_level)
+        for section in sections:
+            section["title"] = re.sub(r"<[^>]+>", "", section["title"]).strip()
+        return [section for section in sections if section["title"] and section["content"]]
 
     @staticmethod
     def _fallback_generate_cases(text: str, module: str) -> list[dict[str, str]]:

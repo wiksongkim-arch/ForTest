@@ -4,42 +4,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
-
-def _normalize_https_base_url(value: str) -> str | None:
-    if not isinstance(value, str):
-        return None
-    candidate = value.strip()
-    if (
-        not candidate
-        or "?" in candidate
-        or "#" in candidate
-        or "\\" in candidate
-        or any(ord(character) < 32 for character in candidate)
-    ):
-        return None
-    try:
-        parsed = urlsplit(candidate)
-        hostname = parsed.hostname
-        port = parsed.port
-        if (
-            parsed.scheme.lower() != "https"
-            or not hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            return None
-    except (TypeError, ValueError, UnicodeError):
-        return None
-    authority = f"[{hostname}]" if ":" in hostname else hostname
-    if port is not None:
-        authority = f"{authority}:{port}"
-    return urlunsplit(
-        ("https", authority, parsed.path.rstrip("/"), "", "")
-    )
+from backend.ai.endpoint import normalize_https_base_url
 
 
 class MiniMaxServiceError(RuntimeError):
@@ -57,7 +23,7 @@ class MiniMaxService:
     ):
         if not isinstance(api_key, str) or not api_key.strip():
             raise MiniMaxServiceError("MiniMax credential is not configured.")
-        normalized_base_url = _normalize_https_base_url(base_url)
+        normalized_base_url = normalize_https_base_url(base_url)
         if normalized_base_url is None:
             raise MiniMaxServiceError("MiniMax base URL is invalid.")
         if not isinstance(model, str) or not model.strip():

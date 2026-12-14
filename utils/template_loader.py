@@ -1,9 +1,13 @@
 """
 测试用例模板加载器 - 加载、结构化、缓存模板
 """
+import hashlib
 import json
 import os
+from collections.abc import Sequence
 from datetime import datetime
+from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 from uuid import uuid4
@@ -11,10 +15,37 @@ from uuid import uuid4
 from filelock import FileLock
 
 from services.dingtalk_spreadsheet import DingTalkSpreadSheetMCPService
+from utils.default_templates import CONTENT_TEMPLATE, DefaultTemplateManager
 
 
 TEMPLATE_CACHE_PATH = "output/test_case_template.json"
 TEMPLATE_CACHE_TTL = 24 * 60 * 60  # 24小时
+
+
+def _read_rows(source) -> tuple[tuple[str, ...], ...]:
+    """解析首个工作表，保留原有空列及钉钉导出文件的错误尺寸兼容。"""
+
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(source, read_only=True, data_only=True)
+    try:
+        if not workbook.worksheets:
+            raise RuntimeError("本地用例模板没有工作表")
+        sheet = workbook.worksheets[0]
+        sheet.reset_dimensions()
+        return tuple(
+            tuple("" if value is None else str(value) for value in row)
+            for row in sheet.iter_rows(values_only=True)
+        )
+    finally:
+        workbook.close()
+
+
+@lru_cache(maxsize=1)
+def _bundled_rows(data: bytes) -> tuple[tuple[str, ...], ...]:
+    """只复用通过公开母版摘要校验的不可变行，不缓存用户自定义内容或路径。"""
+
+    return _read_rows(BytesIO(data))
 
 
 class TemplateLoader:
@@ -51,11 +82,11 @@ class TemplateLoader:
             return self._template_cache
 
         if self.template_url:
-            cached = self._load_from_cache()
-            if cached and not force_refresh:
-                if self._is_cache_valid(cached):
-                    self._template_cache = cached
-                    return cached
+            # 强制刷新不等待旧缓存的文件锁，也不解析即将被替换的旧内容。
+            cached = None if force_refresh else self._load_from_cache()
+            if cached and self._is_cache_valid(cached):
+                self._template_cache = cached
+                return cached
             template_data = self._fetch_from_dingtalk()
             self._save_to_cache(template_data)
         else:
@@ -78,8 +109,8 @@ class TemplateLoader:
 
     def _save_to_cache(self, data: Dict[str, Any]) -> None:
         """保存到本地缓存"""
-        os.makedirs(os.path.dirname(self.cache_path), exist_ok=True)
         destination = Path(self.cache_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_name(
             f".{destination.name}.{uuid4().hex}.tmp"
         )
@@ -109,7 +140,6 @@ class TemplateLoader:
         """从钉钉文档获取模板"""
         if self.spreadsheet_service is None:
             raise RuntimeError("钉钉表格 MCP 尚未配置")
-        self._ensure_directory_exists()
         result = self.spreadsheet_service.get_document_content(
             self.template_url
         )
@@ -124,32 +154,18 @@ class TemplateLoader:
         """从用户工作副本读取模板，打包母版永远不进入写路径。"""
 
         path = self.local_template_path
-        if path is None or not path.is_file() or path.suffix.casefold() != ".xlsx":
+        if path is None or path.suffix.casefold() != ".xlsx" or not path.is_file():
             raise RuntimeError("本地用例模板不可用")
-        from openpyxl import load_workbook
-
-        workbook = load_workbook(path, read_only=True, data_only=True)
-        try:
-            if not workbook.worksheets:
-                raise RuntimeError("本地用例模板没有工作表")
-            sheet = workbook.worksheets[0]
-            # 钉钉导出的 XLSX 可能把 dimension 错写成 A1:A1，读取前重算有效范围。
-            reset_dimensions = getattr(sheet, "reset_dimensions", None)
-            if callable(reset_dimensions):
-                reset_dimensions()
-            rows = [
-                ["" if value is None else str(value) for value in values]
-                for values in sheet.iter_rows(values_only=True)
-            ]
-        finally:
-            workbook.close()
-        return self._structure_template(rows)
-
-    def _ensure_directory_exists(self) -> None:
-        """确保目录存在"""
-        directory = os.path.dirname(self.cache_path)
-        if directory and not os.path.exists(directory):
-            os.makedirs(directory, exist_ok=True)
+        # 每次刷新都从当前工作副本取样。同名、同大小、保留时间戳的替换也能识别。
+        # 大文件直接交给 openpyxl 读取，避免额外创建一份完整字节副本。
+        with path.open("rb") as source:
+            if os.fstat(source.fileno()).st_size <= 1024 * 1024:
+                data = source.read()
+                definition = DefaultTemplateManager._definition(CONTENT_TEMPLATE)
+                if hashlib.sha256(data).hexdigest() == definition.sha256:
+                    return self._structure_template(_bundled_rows(data))
+                source.seek(0)
+            return self._structure_template(_read_rows(source))
 
     def _parse_template_rows(self, result: Dict[str, Any]) -> List[List[str]]:
         """
@@ -192,71 +208,30 @@ class TemplateLoader:
 
         return rows
 
-    def _structure_template(self, rows: List[List[str]]) -> Dict[str, Any]:
-        """
-        结构化模板数据
+    def _structure_template(self, rows: Sequence[Sequence[str]]) -> Dict[str, Any]:
+        """第一行为列名，第二行为字段规范，从第三行起按用例名称收集组件。"""
 
-        Args:
-            rows: 原始行数据，第0行是标题，第1行是字段规范，第2行起是模板内容
-
-        Returns:
-            结构化模板 {"field_specs": {...}, "components": {...}}
-        """
         if len(rows) < 2:
             return {"field_specs": {}, "components": {}}
-
-        headers = rows[0] if rows else []
-        # 从第1行获取表头并拼接第2行形成规范描述field_specs
-        field_specs = self._parse_field_specs(rows[1] if len(rows) > 1 else [], headers)
-
+        field_specs = {
+            header.strip(): (value or "").strip()
+            for header, value in zip(rows[0], rows[1]) if header.strip()
+        }
         components: Dict[str, List[Dict]] = {}
-
-        # 从第3行开始（第0行是标题，第1行是字段规范，第2行开始是模板内容）
-        start_idx = 2
-        if len(rows) > start_idx:
-            for row in rows[start_idx:]:
-                if not row or len(row) < 3:
-                    continue
-
-                component_name = row[2] if len(row) > 2 else ""  # 用例名称列
-                if not component_name or not component_name.strip():
-                    continue
-
-                template_item = {
-                    "用例步骤": row[4] if len(row) > 4 else "",  # 用例步骤列
-                    "预期结果": row[5] if len(row) > 5 else ""   # 预期结果列
-                }
-
-                if component_name not in components:
-                    components[component_name] = []
-                components[component_name].append(template_item)
-
+        for row in rows[2:]:
+            # 钉钉 displayValues 可能以 null 表示中间空行，后续组件仍须继续解析。
+            if row and len(row) > 2 and row[2] and row[2].strip():
+                components.setdefault(row[2], []).append({
+                    "用例步骤": row[4] if len(row) > 4 else "",
+                    "预期结果": row[5] if len(row) > 5 else "",
+                })
         return {
             "version": "1.0",
             "updated_at": datetime.now().isoformat(),
             "source_url": "",
             "field_specs": field_specs,
-            "components": components
+            "components": components,
         }
-
-    def _parse_field_specs(self, specs_row: List[str], headers: List[str]) -> Dict[str, str]:
-        """
-        解析字段规范说明
-
-        Args:
-            specs_row: 字段规范行数据
-            headers: 表头行
-
-        Returns:
-            {"用例目录": "规范1", "用例等级": "规范2", ...}
-        """
-        field_specs = {}
-        for i, header in enumerate(headers):
-            header = header.strip()
-            if header and i < len(specs_row):
-                value = specs_row[i] if specs_row[i] else ""
-                field_specs[header] = value.strip()
-        return field_specs
 
     def get_component_names(self) -> List[str]:
         """获取所有组件名称"""
@@ -267,11 +242,7 @@ class TemplateLoader:
         """获取指定名称的组件模板"""
         template = self.load_template()
         all_components = template.get("components", {})
-        result = {}
-        for name in names:
-            if name in all_components:
-                result[name] = all_components[name]
-        return result
+        return {name: all_components[name] for name in names if name in all_components}
 
     def get_field_specs(self) -> Dict[str, str]:
         """获取字段规范说明"""
