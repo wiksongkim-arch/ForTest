@@ -155,10 +155,8 @@ class SettingsService:
 
     def snapshot(self) -> SettingsSnapshot:
         with self._update_lock:
-            settings = AppSettings.model_validate(
-                self._load_repository().model_dump()
-            )
-            settings = self._resolve_runtime_paths(settings)
+            # 仓库只返回已校验的不可变模型，凭据仍在同一把锁内逐次实时读取。
+            settings = self._resolve_runtime_paths(self._load_repository())
             configuration_api_keys = {}
             for configuration in settings.ai.configurations:
                 value, _source = self._get_ai_configuration_secret_unlocked(
@@ -639,6 +637,8 @@ class SettingsService:
     def ai_configuration_is_complete(
         self,
         configuration: AIConfiguration,
+        *,
+        secret_status: SecretStatus | None = None,
     ) -> bool:
         """判断配置能否进入业务模型列表，不发起任何网络请求。"""
 
@@ -654,9 +654,8 @@ class SettingsService:
         elif not configuration.base_url:
             return False
         if configuration.requires_api_key():
-            return self.ai_configuration_secret_status(
-                configuration.id
-            ).configured
+            status = secret_status or self.ai_configuration_secret_status(configuration.id)
+            return status.configured
         return True
 
     @staticmethod
@@ -809,52 +808,38 @@ class SettingsService:
                 )
             )
 
-    def trash_ai_configuration(self, configuration_id: str) -> AppSettings:
-        with self._update_lock:
-            current = self._load_repository()
-            target = self._configuration_by_id(current, configuration_id)
-            if target.deleted_at is not None:
-                return current
-            trashed = target.model_copy(
-                update={
-                    "deleted_at": datetime.now(timezone.utc),
-                    "updated_at": datetime.now(timezone.utc),
-                }
-            )
-            configurations = tuple(
-                trashed if item.id == target.id else item
-                for item in current.ai.configurations
-            )
-            return self.repository.save(
-                self._replace_ai_settings(current, configurations)
-            )
+    def _save_configuration_change(
+        self, current: AppSettings, target: AIConfiguration, **changes: Any,
+    ) -> AppSettings:
+        """单项状态变更保持原排序，不触碰密钥。调用方在同一把更新锁内完成校验。"""
 
-    def restore_ai_configuration(self, configuration_id: str) -> AppSettings:
+        updated = target.model_copy(update=changes)
+        configurations = tuple(
+            updated if item.id == target.id else item for item in current.ai.configurations
+        )
+        return self.repository.save(self._replace_ai_settings(current, configurations))
+
+    def _mark_deleted(self, configuration_id: str, deleted: bool) -> AppSettings:
         with self._update_lock:
             current = self._load_repository()
             target = self._configuration_by_id(current, configuration_id)
-            if target.deleted_at is None:
+            if (target.deleted_at is not None) == deleted:
                 return current
-            if any(
-                item.id != target.id
-                and item.deleted_at is None
-                and item.name.casefold() == target.name.casefold()
+            if not deleted and any(
+                item.deleted_at is None and item.name.casefold() == target.name.casefold()
                 for item in current.ai.configurations
             ):
                 raise SettingsValidationError("存在同名配置，无法恢复")
-            restored = target.model_copy(
-                update={
-                    "deleted_at": None,
-                    "updated_at": datetime.now(timezone.utc),
-                }
+            now = datetime.now(timezone.utc)
+            return self._save_configuration_change(
+                current, target, deleted_at=now if deleted else None, updated_at=now,
             )
-            configurations = tuple(
-                restored if item.id == target.id else item
-                for item in current.ai.configurations
-            )
-            return self.repository.save(
-                self._replace_ai_settings(current, configurations)
-            )
+
+    def trash_ai_configuration(self, configuration_id: str) -> AppSettings:
+        return self._mark_deleted(configuration_id, True)
+
+    def restore_ai_configuration(self, configuration_id: str) -> AppSettings:
+        return self._mark_deleted(configuration_id, False)
 
     @staticmethod
     def _remove_configuration_from_policy(
@@ -933,24 +918,10 @@ class SettingsService:
             current = self._load_repository()
             target = self._configuration_by_id(current, configuration_id)
             checked_at = datetime.now(timezone.utc)
-            updated = target.model_copy(
-                update={
-                    "status": (
-                        AIConfigurationStatus.passed
-                        if ok
-                        else AIConfigurationStatus.error
-                    ),
-                    "status_detail": safe_detail,
-                    "checked_at": checked_at,
-                    "updated_at": checked_at,
-                }
-            )
-            configurations = tuple(
-                updated if item.id == target.id else item
-                for item in current.ai.configurations
-            )
-            return self.repository.save(
-                self._replace_ai_settings(current, configurations)
+            return self._save_configuration_change(
+                current, target,
+                status=AIConfigurationStatus.passed if ok else AIConfigurationStatus.error,
+                status_detail=safe_detail, checked_at=checked_at, updated_at=checked_at,
             )
 
     def save_test_case_model_policy(
@@ -986,15 +957,8 @@ class SettingsService:
             policies = current.ai.test_case_policies.model_copy(
                 update={normalized_stage: candidate}
             )
-            prospective = current.model_copy(
-                update={
-                    "ai": current.ai.model_copy(
-                        update={"test_case_policies": policies}
-                    )
-                }
-            )
             return self.repository.save(
-                AppSettings.model_validate(prospective.model_dump())
+                self._replace_ai_settings(current, current.ai.configurations, policies=policies)
             )
 
     def update_provider_secret(self, provider: str, value: str) -> None:

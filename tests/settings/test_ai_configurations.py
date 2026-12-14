@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -66,6 +68,43 @@ def test_provider_catalog_keeps_required_product_order():
         "wenxin",
         "hunyuan",
     ]
+
+
+def test_settings_reuse_detects_external_replacement_and_fresh_secrets(tmp_path):
+    """缓存命中时也要实时取凭据，并识别大小、时间均未变的文件替换。"""
+
+    service, secrets = _service(tmp_path)
+    item = _cloud_configuration("first", "QA-Alpha")
+    service.save_ai_configuration(item, api_key="synthetic-first")
+    path = tmp_path / "settings.json"
+    stamp = path.stat().st_mtime_ns
+    before = service.snapshot()
+    secrets.set(ai_configuration_secret_name(item.id), "synthetic-next")
+    after = service.snapshot()
+    assert before.secrets.reveal_ai_configuration(item.id) == "synthetic-first"
+    assert after.secrets.reveal_ai_configuration(item.id) == "synthetic-next"
+    assert "synthetic-" not in path.read_text(encoding="utf-8")
+    data = path.read_bytes()
+    path.write_bytes(data.replace(b"QA-Alpha", b"QA-Bravo"))
+    os.utime(path, ns=(stamp, stamp))
+    assert service.load().ai.configurations[0].name == "QA-Bravo"
+    assert before.settings.ai.configurations[0].name == "QA-Alpha"
+    path.write_bytes(b"{")
+    with pytest.raises(json.JSONDecodeError):
+        service.load()
+    path.unlink()
+    assert not service.load().ai.configurations
+
+
+def test_configuration_views_read_status_once_per_cloud_item(tmp_path):
+    from backend.api.settings_routes import ai_configurations_view, test_case_model_policies_view
+
+    service, secrets = _service(tmp_path)
+    service.save_ai_configuration(_cloud_configuration("first", "QA"), api_key="synthetic-only")
+    for view in (ai_configurations_view, test_case_model_policies_view):
+        with patch.object(secrets, "get", wraps=secrets.get) as lookup:
+            assert "synthetic-only" not in repr(view(service))
+            lookup.assert_called_once_with(ai_configuration_secret_name("first"))
 
 
 def test_v2_migration_creates_stable_legacy_configurations(tmp_path: Path):

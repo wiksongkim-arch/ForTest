@@ -14,7 +14,9 @@ import requests
 import httpx
 
 from backend.ai.base import ProviderResponseError, ProviderUnavailableError
+from backend.ai.http_provider import HTTPProvider
 from backend.ai.types import StageEvidence
+from backend.ai.structured_schema import validate_schema as _validate_schema
 from backend.settings.models import AIConfiguration, ProviderName
 
 
@@ -25,34 +27,6 @@ _IMAGE_MIME_TYPES = {
     ".webp": "image/webp",
 }
 _MAX_IMAGE_BYTES = 20 * 1024 * 1024
-
-
-def _validate_schema(value: Any, schema: dict[str, Any]) -> None:
-    kind = schema.get("type")
-    if kind == "object":
-        if type(value) is not dict:
-            raise ValueError("expected object")
-        properties = schema.get("properties") or {}
-        if any(name not in value for name in schema.get("required") or []):
-            raise ValueError("missing field")
-        if schema.get("additionalProperties") is False:
-            if any(name not in properties for name in value):
-                raise ValueError("unexpected field")
-        for name, nested in value.items():
-            if name in properties:
-                _validate_schema(nested, properties[name])
-        return
-    if kind == "array":
-        if type(value) is not list:
-            raise ValueError("expected array")
-        item_schema = schema.get("items")
-        if item_schema:
-            for item in value:
-                _validate_schema(item, item_schema)
-        return
-    if kind == "string" and type(value) is str:
-        return
-    raise ValueError("invalid schema value")
 
 
 def _image_data(path: Path) -> tuple[str, str]:
@@ -67,9 +41,7 @@ def _image_data(path: Path) -> tuple[str, str]:
     return mime, base64.b64encode(content).decode("ascii")
 
 
-class _StructuredHTTPClient:
-    runtime_mode = "http"
-
+class _StructuredHTTPClient(HTTPProvider):
     def __init__(
         self,
         configuration: AIConfiguration,
@@ -80,33 +52,15 @@ class _StructuredHTTPClient:
         self.configuration = configuration
         self.name = ProviderName(configuration.provider.value)
         self.api_key = api_key.strip() if isinstance(api_key, str) else ""
-        # 自有 httpx 客户端关闭时会主动打断在途套接字，避免取消后遗留线程。
-        self.session = (
-            session
-            if session is not None
-            else httpx.Client(verify=True, follow_redirects=False)
-        )
-        self._owns_session = session is None
-        self._closed = False
-        self._cancelled = False
+        super().__init__(session)
 
-    def cancel(self) -> None:
-        self._cancelled = True
-        if self._owns_session:
-            try:
-                self.session.close()
-            except Exception:
-                pass
+    @property
+    def session(self):
+        return self._session
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self._owns_session:
-            try:
-                self.session.close()
-            except Exception:
-                pass
+    @session.setter
+    def session(self, value):
+        self._session = value
 
     def run_structured_stage(
         self,
@@ -136,25 +90,10 @@ class _StructuredHTTPClient:
                 images,
             )
             try:
-                arguments = {
-                    "json": payload,
-                    "headers": self._headers(),
-                    "timeout": self.configuration.timeout_seconds,
-                }
-                response = self.session.post(
-                    self._endpoint(),
-                    **arguments,
-                    **(
-                        {}
-                        if self._owns_session
-                        else {"verify": True, "allow_redirects": False}
-                    ),
+                response = self._post_json(
+                    self._endpoint(), payload, self._headers(), self.configuration.timeout_seconds,
+                    redirect_error="凭据请求禁止跨域重定向",
                 )
-                # 不跟随携带密钥的重定向，同时兼容不提供状态码的测试替身。
-                status = getattr(response, "status_code", None)
-                if isinstance(status, int) and 300 <= status <= 399:
-                    raise ProviderUnavailableError("凭据请求禁止跨域重定向")
-                response.raise_for_status()
                 data = self._extract(response.json())
                 _validate_schema(data, schema)
                 return data, StageEvidence(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Container
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -12,7 +12,6 @@ from typing import Any, Callable, Mapping
 from backend.ai.base import AIProvider
 from backend.ai.images import ImageWorkspace
 from backend.ai.types import (
-    CASE_OUTPUT_SCHEMA,
     TEST_CASE_FIELDS,
     ProviderUsage,
     SectionAIRequest,
@@ -225,34 +224,36 @@ class TestCaseGenerator:
         self._retry_count = 0
         self._runtime_mode, self._model = self._provider_defaults()
 
-    def _load_template(self) -> dict[str, Any]:
+    def _load_template(self) -> SectionAIRequest:
+        """每次生成独立冻结一次模板，后续区块只替换需求相关字段。"""
+
         try:
             loaded = self.template_loader.load_template(force_refresh=True)
-            if not isinstance(loaded, dict):
-                raise TypeError("template")
             field_specs = loaded.get("field_specs")
             components = loaded.get("components")
-            if not isinstance(field_specs, dict) or not isinstance(
-                components, dict
-            ):
+            if not all(isinstance(item, dict) for item in (loaded, field_specs, components)):
                 raise TypeError("template")
-            return {
-                "field_specs": dict(field_specs),
-                "components": {
-                    name: [item for item in items if isinstance(item, dict)]
-                    for name, items in components.items()
-                    if isinstance(name, str) and isinstance(items, list)
-                },
+            components = {
+                name: [item for item in items if isinstance(item, dict)]
+                for name, items in components.items()
+                if isinstance(name, str) and isinstance(items, list)
             }
         except Exception:
             self.add_log("模板加载失败，将按区块使用安全降级")
-            return {"field_specs": {}, "components": {}}
+            field_specs, components = {}, {}
+        return SectionAIRequest(
+            section_title="", section_content="", images=(),
+            component_names=tuple(components),
+            field_specs=field_specs,
+            component_templates=components,
+            prompts=self.snapshot.settings.prompts.model_dump(mode="python"),
+        )
 
     def _process_section(
         self,
         section: dict[str, Any],
         image_urls: tuple[str, ...],
-        template: dict[str, Any],
+        template: SectionAIRequest,
     ) -> list[dict[str, Any]]:
         local_images: tuple[Path, ...] = ()
         if image_urls:
@@ -271,18 +272,11 @@ class TestCaseGenerator:
 
         self._raise_if_cancelled()
 
-        prompts = self.snapshot.settings.prompts.model_dump(mode="python")
-        components = template["components"]
-        request = SectionAIRequest(
+        request = replace(
+            template,
             section_title=str(section.get("title", "")),
             section_content=str(section.get("content", "")),
             images=local_images,
-            component_names=tuple(components),
-            # SectionAIRequest 会深度冻结输入，避免在每个区块创建两份模板副本。
-            field_specs=template["field_specs"],
-            component_templates=components,
-            prompts=prompts,
-            output_schema=CASE_OUTPUT_SCHEMA,
         )
 
         try:
@@ -297,7 +291,7 @@ class TestCaseGenerator:
 
         self._raise_if_cancelled()
 
-        reason = self._invalid_result_reason(result, components.keys())
+        reason = self._invalid_result_reason(result, template.component_templates)
         if reason:
             return self._fallback_for_section(section, reason)
 

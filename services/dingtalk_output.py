@@ -228,26 +228,7 @@ class DingTalkOutputWriter:
                 f"{stage}失败（{type(exc).__name__}）",
             ) from None
 
-        try:
-            output_path = self._local_output_path(
-                local_output_dir,
-                safe_title,
-            )
-            output_path = self._write_local_backup(output_path, safe_cases, safe_title)
-        except Exception as exc:
-            return OutputWriteResult(
-                dingtalk_doc_url=doc_url,
-                node_id=node_id,
-                output_file_path=None,
-                partial_failure=True,
-                local_error=f"本地备份写入失败（{type(exc).__name__}）",
-            )
-
-        return OutputWriteResult(
-            dingtalk_doc_url=doc_url,
-            node_id=node_id,
-            output_file_path=str(output_path),
-        )
+        return self._backup_verified(node_id, safe_cases, local_output_dir, safe_title)
 
     def recover_existing(
         self,
@@ -290,9 +271,20 @@ class DingTalkOutputWriter:
             dict(zip(TEST_CASE_FIELDS, row))
             for row in rows[1:]
         ])
+        return self._backup_verified(node_id, safe_cases, local_output_dir)
+
+    def _backup_verified(
+        self,
+        node_id: str,
+        safe_cases: Sequence[Mapping[str, str]],
+        local_output_dir: str | Path,
+        safe_title: str | None = None,
+    ) -> OutputWriteResult:
+        """远端验收成功后只补写本地文件。备份失败保留远端节点和安全的错误类型。"""
+
         try:
-            title = self.document_service.get_document_name(node_id)
-            safe_title = self._safe_output_title(title)
+            if safe_title is None:
+                safe_title = self._safe_output_title(self.document_service.get_document_name(node_id))
             output_path = self._local_output_path(local_output_dir, safe_title)
             output_path = self._write_local_backup(output_path, safe_cases, safe_title)
         except Exception as exc:
@@ -496,13 +488,9 @@ class DingTalkOutputWriter:
         csv_text: str,
         expected_rows: list[list[str]],
     ) -> None:
-        actual_rows = DingTalkOutputWriter._parse_readback(csv_text)
-        if not actual_rows or actual_rows[0] != list(CASE_COLUMNS):
-            raise RuntimeError("回读表头不匹配")
-        if len(actual_rows) != len(expected_rows):
-            raise RuntimeError("回读行数不匹配")
-        if any(len(row) != len(CASE_COLUMNS) for row in actual_rows):
-            raise RuntimeError("回读列数不匹配")
+        actual_rows = DingTalkOutputWriter._verify_readback_shape(
+            csv_text, expected_case_count=len(expected_rows) - 1,
+        )
         if any(
             not DingTalkOutputWriter._readback_cells_equal(expected, actual)
             for expected_row, actual_row in zip(expected_rows, actual_rows)

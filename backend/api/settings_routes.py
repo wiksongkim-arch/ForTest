@@ -239,14 +239,12 @@ def document_view(service: SettingsService) -> dict:
     }
 
 
+def _prompt_variables(name: str) -> dict:
+    return {kind: sorted(values) for kind, values in PROMPT_VARIABLES[name].items()}
+
+
 def prompt_variable_view() -> dict:
-    return {
-        name: {
-            kind: sorted(values)
-            for kind, values in contract.items()
-        }
-        for name, contract in PROMPT_VARIABLES.items()
-    }
+    return {name: _prompt_variables(name) for name in PROMPT_VARIABLES}
 
 
 def prompt_view(service: SettingsService) -> dict:
@@ -288,7 +286,7 @@ def prompt_group_view(settings, prompt_name: str) -> dict:
     return {
         "selected_option_id": slot.selected_option_id,
         "options": options,
-        "variables": prompt_variable_view()[prompt_name],
+        "variables": _prompt_variables(prompt_name),
     }
 
 
@@ -313,15 +311,8 @@ def ai_view(service: SettingsService) -> dict:
     return {
         **settings.model_dump(mode="json"),
         "secret_status": {
-            "codex": service.secret_status(
-                "codex_api_key"
-            ).model_dump(mode="json"),
-            "minimax": service.secret_status(
-                "minimax_api_key"
-            ).model_dump(mode="json"),
-            "openai_compatible": service.secret_status(
-                "openai_compatible_api_key"
-            ).model_dump(mode="json"),
+            provider: service.secret_status(f"{provider}_api_key").model_dump(mode="json")
+            for provider in ("codex", "minimax", "openai_compatible")
         },
         "openai_compatible_presets": {
             name: {
@@ -343,16 +334,19 @@ def ai_configuration_view(
     configuration: AIConfiguration,
 ) -> dict:
     spec = PROVIDER_SPEC_BY_ID[configuration.provider]
+    # 完整性和掩码共享同一次凭据状态查询，防止列表刷新过程中显示不一致。
+    status = (
+        service.ai_configuration_secret_status(configuration.id)
+        if configuration.requires_api_key() else None
+    )
     view = {
         **configuration.model_dump(mode="json"),
         "provider_label": spec.label,
         "display_model": f"{spec.label} · {configuration.model}",
-        "complete": service.ai_configuration_is_complete(configuration),
+        "complete": service.ai_configuration_is_complete(configuration, secret_status=status),
     }
-    if configuration.provider != AIConfigurationProvider.codex:
-        view["secret_status"] = service.ai_configuration_secret_status(
-            configuration.id
-        ).model_dump(mode="json")
+    if status is not None:
+        view["secret_status"] = status.model_dump(mode="json")
     return view
 
 
@@ -375,10 +369,10 @@ def ai_configurations_view(service: SettingsService) -> dict:
 def test_case_model_policies_view(service: SettingsService) -> dict:
     settings = service.load()
     complete = [
-        ai_configuration_view(service, item)
+        view
         for item in settings.ai.configurations
         if item.deleted_at is None
-        and service.ai_configuration_is_complete(item)
+        and (view := ai_configuration_view(service, item))["complete"]
     ]
     return {
         "policies": settings.ai.test_case_policies.model_dump(mode="json"),
@@ -463,7 +457,7 @@ def validate_prompt_draft(prompt_name: str, content: str) -> dict:
         ) from None
     return {
         "ok": True,
-        "variables": prompt_variable_view()[prompt_name],
+        "variables": _prompt_variables(prompt_name),
     }
 
 
@@ -514,6 +508,25 @@ def _resolved_document_settings(
         ) from None
 
 
+def _secret_changes(payload: DocumentUpdate | AIUpdate) -> tuple[dict[str, str], set[str]]:
+    """只处理显式允许的凭据字段；清除优先于写入，文档连接仍执行 HTTPS 校验。"""
+
+    document = isinstance(payload, DocumentUpdate)
+    names = (
+        ("document_mcp_url", "spreadsheet_mcp_url") if document
+        else ("codex_api_key", "minimax_api_key", "openai_compatible_api_key")
+    )
+    updates, cleared = {}, set()
+    for name in names:
+        if getattr(payload, f"clear_{name}"):
+            cleared.add(name)
+        else:
+            value = _normalized_secret(getattr(payload, name), clear=False, require_https=document)
+            if value is not None:
+                updates[name] = value
+    return updates, cleared
+
+
 def apply_document_update(
     service: SettingsService,
     payload: DocumentUpdate,
@@ -522,34 +535,8 @@ def apply_document_update(
         service.load().document,
         payload,
     )
-    clear_flags = {
-        "document_mcp_url": payload.clear_document_mcp_url,
-        "spreadsheet_mcp_url": payload.clear_spreadsheet_mcp_url,
-    }
-    candidates = {
-        "document_mcp_url": payload.document_mcp_url,
-        "spreadsheet_mcp_url": payload.spreadsheet_mcp_url,
-    }
-    updates = {
-        name: normalized
-        for name, value in candidates.items()
-        if (
-            normalized := _normalized_secret(
-                value,
-                clear=clear_flags[name],
-                require_https=True,
-            )
-        )
-        is not None
-    }
-    service.update_group(
-        "document",
-        document,
-        secret_updates=updates,
-        clear_secrets={
-            name for name, clear in clear_flags.items() if clear
-        },
-    )
+    updates, cleared = _secret_changes(payload)
+    service.update_group("document", document, secret_updates=updates, clear_secrets=cleared)
 
 
 def apply_ai_update(service: SettingsService, payload: AIUpdate) -> None:
@@ -557,29 +544,7 @@ def apply_ai_update(service: SettingsService, payload: AIUpdate) -> None:
     ai = AISettings.model_validate(
         {key: data[key] for key in AISettings.model_fields}
     )
-    clear_flags = {
-        "codex_api_key": payload.clear_codex_api_key,
-        "minimax_api_key": payload.clear_minimax_api_key,
-        "openai_compatible_api_key": (
-            payload.clear_openai_compatible_api_key
-        ),
-    }
-    candidates = {
-        "codex_api_key": payload.codex_api_key,
-        "minimax_api_key": payload.minimax_api_key,
-        "openai_compatible_api_key": payload.openai_compatible_api_key,
-    }
-    updates = {
-        name: normalized
-        for name, value in candidates.items()
-        if (
-            normalized := _normalized_secret(
-                value,
-                clear=clear_flags[name],
-            )
-        )
-        is not None
-    }
+    updates, cleared = _secret_changes(payload)
 
     def validate_final_state(prospective, resolved_secrets) -> None:
         prospective_ai = prospective.ai
@@ -611,9 +576,7 @@ def apply_ai_update(service: SettingsService, payload: AIUpdate) -> None:
         "ai",
         ai,
         secret_updates=updates,
-        clear_secrets={
-            name for name, clear in clear_flags.items() if clear
-        },
+        clear_secrets=cleared,
         final_state_validator=validate_final_state,
     )
     clear_connection_diagnostic_cache()

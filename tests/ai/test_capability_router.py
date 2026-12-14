@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from backend.ai.capability_router import CapabilityRouterProvider
+from backend.ai.structured_schema import validate_schema
+from backend.ai.types import CASE_OUTPUT_SCHEMA
 from backend.ai.types import SectionAIRequest, StageEvidence
 from backend.settings.defaults import default_settings
 from backend.settings.models import (
@@ -172,6 +176,42 @@ def test_ordered_policy_falls_back_per_stage_and_records_actual_configuration():
     assert "回退 1 次" in result.evidence[0].detail
     assert result.evidence[0].provider == ProviderName.deepseek
     assert result.evidence[1].provider == ProviderName.openai
+
+
+def test_unneeded_cli_fallback_is_not_probed():
+    """首选模型完成时，不应再探测候补 CLI 或访问无关配置的凭据。"""
+
+    primary = _configuration("primary", "主模型", AIConfigurationProvider.deepseek)
+    spare = AIConfiguration(id="backup", name="备用", provider="codex", model="offline")
+    probes = []
+    router = CapabilityRouterProvider(
+        _snapshot((primary, spare)),
+        codex_path_resolver=lambda name: probes.append(name),
+        client_factory=lambda item, _key: FakeStageClient(item, set(), []),
+    )
+    try:
+        result = router.process_section(_request())
+        assert result.test_cases == [_case()]
+        assert not probes
+    finally:
+        router.close()
+
+
+def test_batch_schema_checks_late_rows_and_respects_optional_fields():
+    """批量校验仍拒绝首行以外的类型漂移、缺列或额外字段。"""
+
+    rows = [_case() for _ in range(100)]
+    validate_schema({"test_cases": rows}, CASE_OUTPUT_SCHEMA)
+    for bad in ({"priority": 1}, {"extra": "x"}, {"remark": None}):
+        with pytest.raises(ValueError):
+            validate_schema({"test_cases": rows + [{**_case(), **bad}]}, CASE_OUTPUT_SCHEMA)
+    with pytest.raises(ValueError):
+        validate_schema({"test_cases": rows + [{}]}, CASE_OUTPUT_SCHEMA)
+    schema = {"type": "array", "items": {
+        "type": "object", "properties": {"optional": {"type": "string"}},
+        "required": [], "additionalProperties": False,
+    }}
+    validate_schema([{}, {"optional": "ok"}], schema)
 
 
 def test_custom_policy_changes_component_priority_without_affecting_case_stage():

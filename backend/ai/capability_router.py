@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
 from typing import Any, Callable
 
-from backend.ai.base import ProviderResponseError, ProviderUnavailableError
+from backend.ai.base import ProviderUnavailableError
 from backend.ai.codex_provider import CodexProvider
 from backend.ai.openai_compatible_provider import OpenAICompatibleProvider
 from backend.ai.provider_specs import openai_compatible_request_options
@@ -39,7 +39,7 @@ from backend.settings.models import (
     ProviderName,
     SettingsSnapshot,
 )
-from backend.settings.prompts import PromptCatalog
+from backend.ai.section_prompts import SectionPrompts, filter_components
 
 
 CodexPathResolver = Callable[[str], Path | None]
@@ -60,6 +60,11 @@ class CapabilityRouterProvider:
         client_factory: ClientFactory | None = None,
     ) -> None:
         self.snapshot = snapshot
+        # 任务只持有一个不可变配置快照。预先建立有序索引，按需检查回退项，
+        # 避免每个区块、每个步骤都探测不会被用到的本地 CLI 路径。
+        self._active = {
+            item.id: item for item in snapshot.settings.ai.configurations if item.deleted_at is None
+        }
         self.codex_path_resolver = codex_path_resolver
         self.client_factory = client_factory
         self._clients: dict[str, Any] = {}
@@ -70,8 +75,7 @@ class CapabilityRouterProvider:
     def health_check(self) -> ProviderHealth:
         usable = any(
             self._configuration_usable(item, require_vision=False)
-            for item in self.snapshot.settings.ai.configurations
-            if item.deleted_at is None
+            for item in self._active.values()
         )
         return ProviderHealth(
             ok=usable,
@@ -87,17 +91,12 @@ class CapabilityRouterProvider:
     def process_section(self, request: SectionAIRequest) -> SectionAIResult:
         if self._closed or self._cancelled:
             raise ProviderUnavailableError("AI 能力路由器已关闭")
-        prompts = self._validated_prompts(request)
+        prompts = SectionPrompts(request)
         evidence: list[StageEvidence] = []
         image_findings: list[str] = []
 
         if request.images:
-            image_prompt = self._render(
-                "image_understanding",
-                prompts["image_understanding"],
-                section_title=request.section_title,
-                image_count=len(request.images),
-            )
+            image_prompt = prompts.image()
             image_data, image_evidence = self._run_with_fallback(
                 policy_stage="image_understanding",
                 evidence_stage="image_analysis",
@@ -109,18 +108,7 @@ class CapabilityRouterProvider:
             image_findings = list(image_data.get("image_findings") or [])
             evidence.append(image_evidence)
 
-        requirement = (
-            f"{request.section_title}\n\n{request.section_content}\n\n"
-            f"{json.dumps(image_findings, ensure_ascii=False)}"
-        )
-        component_prompt = self._render(
-            "component_matching",
-            prompts["component_matching"],
-            requirement=requirement,
-            component_names=json.dumps(
-                list(request.component_names), ensure_ascii=False
-            ),
-        )
+        component_prompt = prompts.components(image_findings)
         component_data, component_evidence = self._run_with_fallback(
             policy_stage="component_matching",
             evidence_stage="component_matching",
@@ -129,35 +117,10 @@ class CapabilityRouterProvider:
             schema=COMPONENT_OUTPUT_SCHEMA,
         )
         evidence.append(component_evidence)
-        allowed = set(request.component_names)
-        matched_components: list[str] = []
-        for name in component_data.get("matched_components") or []:
-            if name in allowed and name not in matched_components:
-                matched_components.append(name)
-
-        matched_templates = {
-            name: request.component_templates[name]
-            for name in matched_components
-            if name in request.component_templates
-        }
-        system_prompt = self._render(
-            "case_generation_system",
-            prompts["case_generation_system"],
-            field_specs=json.dumps(request.field_specs, ensure_ascii=False),
+        matched_components = filter_components(
+            component_data.get("matched_components") or [], request.component_names,
         )
-        user_prompt = self._render(
-            "case_generation_user",
-            prompts["case_generation_user"],
-            section_title=request.section_title,
-            section_content=request.section_content,
-            image_findings=json.dumps(image_findings, ensure_ascii=False),
-            matched_components=json.dumps(
-                matched_components, ensure_ascii=False
-            ),
-            matched_templates=json.dumps(
-                matched_templates, ensure_ascii=False
-            ),
-        )
+        system_prompt, user_prompt = prompts.cases(image_findings, matched_components)
         minimum_cases = CodexProvider._minimum_case_count(
             request,
             matched_components,
@@ -189,52 +152,15 @@ class CapabilityRouterProvider:
             evidence=evidence,
         )
 
-    @staticmethod
-    def _validated_prompts(request: SectionAIRequest) -> dict[str, str]:
-        names = (
-            "image_understanding",
-            "component_matching",
-            "case_generation_system",
-            "case_generation_user",
-        )
-        try:
-            prompts = {name: str(request.prompts[name]) for name in names}
-            for name, value in prompts.items():
-                PromptCatalog.validate(name, value)
-            return prompts
-        except Exception:
-            raise ProviderResponseError("提示词配置无效") from None
-
-    @staticmethod
-    def _render(name: str, template: str, **values: object) -> str:
-        try:
-            return PromptCatalog.render(name, template, **values)
-        except Exception:
-            raise ProviderResponseError("提示词配置无效") from None
-
-    def _ordered_configurations(self, stage: str) -> list[AIConfiguration]:
-        settings = self.snapshot.settings.ai
-        policy = getattr(settings.test_case_policies, stage)
-        active = [
-            item for item in settings.configurations if item.deleted_at is None
-        ]
-        if policy.mode == ModelSelectionMode.ordered:
-            ordered = active
-        else:
-            by_id = {item.id: item for item in active}
-            ordered = [
-                by_id[item]
-                for item in policy.configuration_ids
-                if item in by_id
-            ]
-        return [
-            item
-            for item in ordered
-            if self._configuration_usable(
-                item,
-                require_vision=stage == "image_understanding",
-            )
-        ]
+    def _ordered_configurations(self, stage: str) -> Iterator[AIConfiguration]:
+        policy = getattr(self.snapshot.settings.ai.test_case_policies, stage)
+        ids = self._active if policy.mode == ModelSelectionMode.ordered else policy.configuration_ids
+        for key in ids:
+            item = self._active.get(key)
+            if item is not None and self._configuration_usable(
+                item, require_vision=stage == "image_understanding",
+            ):
+                yield item
 
     def _configuration_usable(
         self,
@@ -244,8 +170,7 @@ class CapabilityRouterProvider:
     ) -> bool:
         if require_vision and not configuration.vision_enabled:
             return False
-        key = self.snapshot.secrets.reveal_ai_configuration(configuration.id)
-        if configuration.requires_api_key() and not key:
+        if configuration.requires_api_key() and not self.snapshot.secrets.reveal_ai_configuration(configuration.id):
             return False
         if configuration.provider == AIConfigurationProvider.codex:
             if configuration.codex_cli_source == CodexCLISource.custom:
@@ -274,10 +199,6 @@ class CapabilityRouterProvider:
         images: tuple[Path, ...] = (),
     ) -> tuple[dict[str, Any], StageEvidence]:
         configurations = self._ordered_configurations(policy_stage)
-        if not configurations:
-            raise ProviderUnavailableError(
-                f"步骤 {policy_stage} 没有可用的 AI 配置"
-            )
         failures: list[str] = []
         for index, configuration in enumerate(configurations):
             if self._cancelled:
@@ -303,10 +224,12 @@ class CapabilityRouterProvider:
             except Exception as exc:
                 failures.append(type(exc).__name__)
                 self._discard_client(configuration.id)
+        if not failures:
+            raise ProviderUnavailableError(f"步骤 {policy_stage} 没有可用的 AI 配置")
         types = "、".join(dict.fromkeys(failures))
         raise ProviderUnavailableError(
             redact_text(
-                f"步骤 {policy_stage} 的 {len(configurations)} 条 AI 配置均调用失败"
+                f"步骤 {policy_stage} 的 {len(failures)} 条 AI 配置均调用失败"
                 + (f"（{types}）" if types else "")
             )
         )
@@ -341,14 +264,7 @@ class CapabilityRouterProvider:
     ) -> tuple[dict[str, Any], StageEvidence]:
         """按明确配置执行通用结构化步骤，供 EIM 等非用例业务安全复用。"""
 
-        configuration = next(
-            (
-                item
-                for item in self.snapshot.settings.ai.configurations
-                if item.id == configuration_id and item.deleted_at is None
-            ),
-            None,
-        )
+        configuration = self._active.get(configuration_id)
         if configuration is None or not self._configuration_usable(
             configuration,
             require_vision=bool(images),

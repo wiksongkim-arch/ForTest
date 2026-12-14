@@ -11,6 +11,7 @@ from backend.ai.codex_provider import CodexProvider
 from backend.ai.model_catalog import (
     _minimax_models_endpoint,
     list_minimax_models,
+    list_openai_compatible_models,
     list_provider_models,
 )
 from backend.settings.defaults import default_settings
@@ -45,6 +46,22 @@ class _Session:
 
 
 class ModelCatalogTests(unittest.TestCase):
+    def test_legacy_catalog_rejects_redirect_and_suppresses_key_echo(self):
+        """旧 MiniMax 和兼容接口也不能向重定向目标转发密钥，或展示回显值。"""
+
+        ai = default_settings().ai
+        for read, settings in (
+            (list_minimax_models, ai.minimax),
+            (list_openai_compatible_models, ai.openai_compatible),
+        ):
+            session = _Session(_Response({"data": [{"id": "synthetic-only"}, {"id": "model"}]}))
+            result = read(settings, "synthetic-only", session=session)
+            self.assertEqual([item["id"] for item in result], ["model"])
+            self.assertFalse(session.calls[0][1]["allow_redirects"])
+            session.response.status_code = 307
+            with self.assertRaises(ProviderUnavailableError):
+                read(settings, "synthetic-only", session=session)
+
     def test_minimax_endpoint_handles_root_and_v1_bases(self):
         self.assertEqual(
             _minimax_models_endpoint("https://api.minimaxi.com"),

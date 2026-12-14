@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 from backend.settings.models import (
     AIConfiguration,
@@ -57,7 +57,9 @@ class ProviderSpec:
     capability_rules: tuple[ModelCapabilityRule, ...] = ()
 
     def view(self) -> dict:
-        value = asdict(self)
+        # 目录元数据全是不可变值，下面为可编辑的能力规则单独创建列表。
+        # 无需先递归复制整棵规则树，再用面向 UI 的表示覆盖它。
+        value = vars(self).copy()
         value["provider"] = self.provider.value
         value["protocol"] = self.protocol.value
         value["response_format_mode"] = self.response_format_mode.value

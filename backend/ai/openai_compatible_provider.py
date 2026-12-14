@@ -13,6 +13,7 @@ import requests
 import httpx
 
 from backend.ai.base import ProviderResponseError, ProviderUnavailableError
+from backend.ai.http_provider import HTTPProvider
 from backend.ai.types import (
     CASE_OUTPUT_SCHEMA,
     COMPONENT_OUTPUT_SCHEMA,
@@ -28,15 +29,10 @@ from backend.settings.models import (
     ProviderName,
     ResponseFormatMode,
 )
-from backend.settings.prompts import PromptCatalog
+from backend.ai.section_prompts import SectionPrompts, filter_components
+from backend.ai.structured_schema import validate_schema as _validate_against_schema
 
 
-_PROMPT_NAMES = (
-    "image_understanding",
-    "component_matching",
-    "case_generation_system",
-    "case_generation_user",
-)
 _IMAGE_MIME_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -47,38 +43,6 @@ _IMAGE_MIME_TYPES = {
 
 class _StructuredOutputError(ValueError):
     """The service response could not satisfy the local output schema."""
-
-
-def _validate_against_schema(value: Any, schema: dict[str, Any]) -> None:
-    expected_type = schema.get("type")
-    if expected_type == "object":
-        if type(value) is not dict:
-            raise ValueError("expected object")
-        properties = schema.get("properties", {})
-        required = schema.get("required", [])
-        if any(name not in value for name in required):
-            raise ValueError("missing required property")
-        if schema.get("additionalProperties") is False:
-            if any(name not in properties for name in value):
-                raise ValueError("unexpected property")
-        for name, nested in value.items():
-            property_schema = properties.get(name)
-            if property_schema is not None:
-                _validate_against_schema(nested, property_schema)
-        return
-    if expected_type == "array":
-        if type(value) is not list:
-            raise ValueError("expected array")
-        item_schema = schema.get("items")
-        if item_schema is not None:
-            for item in value:
-                _validate_against_schema(item, item_schema)
-        return
-    if expected_type == "string":
-        if type(value) is not str:
-            raise ValueError("expected string")
-        return
-    raise ValueError("unsupported schema")
 
 
 def _schema_example(schema: dict[str, Any]) -> Any:
@@ -97,6 +61,43 @@ def _schema_example(schema: dict[str, Any]) -> Any:
     if schema_type == "string":
         return "example"
     raise ValueError("unsupported schema")
+
+
+def _schema_instruction(schema: dict[str, Any]) -> str:
+    example = _schema_example(schema)
+    _validate_against_schema(example, schema)
+    return (
+        "Return JSON matching this schema: "
+        + json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+        + "\nExample JSON output: "
+        + json.dumps(example, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+# 仅复用内置公开结构生成的说明文字；调用者传入的任意结构都不写入缓存。
+_PUBLIC_INSTRUCTIONS = tuple(
+    (deepcopy(schema), _schema_instruction(schema))
+    for schema in (CASE_OUTPUT_SCHEMA, COMPONENT_OUTPUT_SCHEMA, IMAGE_OUTPUT_SCHEMA)
+)
+
+
+def _append_instruction(messages: list[dict[str, Any]], instruction: str) -> None:
+    """只在本次请求的副本上追加说明，图片与文字混排时找到最后一个用户轮次。"""
+
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            message["content"] = f"{content}\n\n{instruction}"
+            return
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    part["text"] = f"{part.get('text', '')}\n\n{instruction}"
+                    return
+        break
+    raise ValueError("a user text prompt is required")
 
 
 def _is_retryable_stage_error(error: Exception) -> bool:
@@ -123,9 +124,8 @@ def _is_retryable_stage_error(error: Exception) -> bool:
     )
 
 
-class OpenAICompatibleProvider:
+class OpenAICompatibleProvider(HTTPProvider):
     name = ProviderName.openai_compatible
-    runtime_mode = "http"
 
     def __init__(
         self,
@@ -160,45 +160,30 @@ class OpenAICompatibleProvider:
             if isinstance(api_key, str) and api_key.strip()
             else None
         )
-        # httpx 的自有连接池可从另一线程关闭，停止任务时能中断在途请求。
-        self._session = (
-            session
-            if session is not None
-            else httpx.Client(verify=True, follow_redirects=False)
-        )
-        self._owns_session = session is None
-        self._closed = False
-        self._cancelled = False
+        super().__init__(session)
+
+    def _require_ready(self) -> None:
+        """在本地准备和每次网络请求前复查取消标志与凭据。"""
+
+        if self._closed or self._cancelled:
+            raise ProviderUnavailableError(f"{self.name.value} provider is closed.")
+        if not self._api_key:
+            raise ProviderUnavailableError(f"{self.name.value} API credential is not configured.")
+        if not self._base_url_valid:
+            raise ProviderUnavailableError(f"{self.name.value} base URL is invalid.")
 
     def health_check(self) -> ProviderHealth:
+        def health(detail: str, ok: bool = False) -> ProviderHealth:
+            return ProviderHealth(ok=ok, provider=self.name, detail=detail, runtime_mode=self.runtime_mode)
+
         if self._closed:
-            return ProviderHealth(
-                ok=False,
-                provider=self.name,
-                detail="Provider is closed.",
-                runtime_mode=self.runtime_mode,
-            )
+            return health("Provider is closed.")
         if not self._api_key:
-            return ProviderHealth(
-                ok=False,
-                provider=self.name,
-                detail="API credential is not configured.",
-                runtime_mode=self.runtime_mode,
-            )
+            return health("API credential is not configured.")
         if not self._base_url_valid:
-            return ProviderHealth(
-                ok=False,
-                provider=self.name,
-                detail="Provider base URL is invalid.",
-                runtime_mode=self.runtime_mode,
-            )
+            return health("Provider base URL is invalid.")
         if self._has_unsupported_capability_selection():
-            return ProviderHealth(
-                ok=False,
-                provider=self.name,
-                detail="Provider response format is not supported.",
-                runtime_mode=self.runtime_mode,
-            )
+            return health("Provider response format is not supported.")
         try:
             response = self._post(
                 self._payload(
@@ -223,43 +208,17 @@ class OpenAICompatibleProvider:
             )
             self._extract_data(response, COMPONENT_OUTPUT_SCHEMA)
         except Exception:
-            return ProviderHealth(
-                ok=False,
-                provider=self.name,
-                detail="Provider health probe failed.",
-                runtime_mode=self.runtime_mode,
-            )
-        return ProviderHealth(
-            ok=True,
-            provider=self.name,
-            detail="Provider health probe succeeded.",
-            runtime_mode=self.runtime_mode,
-        )
+            return health("Provider health probe failed.")
+        return health("Provider health probe succeeded.", ok=True)
 
     def process_section(self, request: SectionAIRequest) -> SectionAIResult:
-        if self._closed or self._cancelled:
-            raise ProviderUnavailableError(
-                f"{self.name.value} provider is closed."
-            )
-        if not self._api_key:
-            raise ProviderUnavailableError(
-                f"{self.name.value} API credential is not configured."
-            )
-        if not self._base_url_valid:
-            raise ProviderUnavailableError(
-                f"{self.name.value} base URL is invalid."
-            )
+        self._require_ready()
         if self._has_unsupported_capability_selection():
             raise ProviderUnavailableError(
                 f"{self.name.value} response format is not supported."
             )
-        prompts = self._validated_prompts(request)
-        image_prompt = self._render_prompt(
-            "image_understanding",
-            prompts["image_understanding"],
-            section_title=request.section_title,
-            image_count=len(request.images),
-        )
+        prompts = SectionPrompts(request, provider=self.name.value)
+        image_prompt = prompts.image()
         image_findings: list[str] = []
         evidence: list[StageEvidence] = []
         skip_detail = self._vision_skip_detail(request)
@@ -283,18 +242,7 @@ class OpenAICompatibleProvider:
             image_findings = image_data["image_findings"]
             evidence.append(image_evidence)
 
-        requirement = (
-            f"{request.section_title}\n\n{request.section_content}\n\n"
-            f"{json.dumps(image_findings, ensure_ascii=False)}"
-        )
-        component_prompt = self._render_prompt(
-            "component_matching",
-            prompts["component_matching"],
-            requirement=requirement,
-            component_names=json.dumps(
-                list(request.component_names), ensure_ascii=False
-            ),
-        )
+        component_prompt = prompts.components(image_findings)
         component_data, component_evidence = self._run_stage(
             "component_matching",
             "You must return structured JSON.",
@@ -302,35 +250,10 @@ class OpenAICompatibleProvider:
             COMPONENT_OUTPUT_SCHEMA,
         )
         evidence.append(component_evidence)
-        allowed = set(request.component_names)
-        matched_components = []
-        for name in component_data.get("matched_components", []):
-            if name in allowed and name not in matched_components:
-                matched_components.append(name)
-
-        matched_templates = {
-            name: request.component_templates[name]
-            for name in matched_components
-            if name in request.component_templates
-        }
-        system_prompt = self._render_prompt(
-            "case_generation_system",
-            prompts["case_generation_system"],
-            field_specs=json.dumps(request.field_specs, ensure_ascii=False),
+        matched_components = filter_components(
+            component_data.get("matched_components", []), request.component_names,
         )
-        user_prompt = self._render_prompt(
-            "case_generation_user",
-            prompts["case_generation_user"],
-            section_title=request.section_title,
-            section_content=request.section_content,
-            image_findings=json.dumps(image_findings, ensure_ascii=False),
-            matched_components=json.dumps(
-                matched_components, ensure_ascii=False
-            ),
-            matched_templates=json.dumps(
-                matched_templates, ensure_ascii=False
-            ),
-        )
+        system_prompt, user_prompt = prompts.cases(image_findings, matched_components)
         case_data, case_evidence = self._run_stage(
             "case_generation",
             system_prompt,
@@ -363,18 +286,7 @@ class OpenAICompatibleProvider:
     ) -> tuple[dict[str, Any], StageEvidence]:
         """供能力路由器执行一个真实步骤，避免重复运行整段流水线。"""
 
-        if self._closed or self._cancelled:
-            raise ProviderUnavailableError(
-                f"{self.name.value} provider is closed."
-            )
-        if not self._api_key:
-            raise ProviderUnavailableError(
-                f"{self.name.value} API credential is not configured."
-            )
-        if not self._base_url_valid:
-            raise ProviderUnavailableError(
-                f"{self.name.value} base URL is invalid."
-            )
+        self._require_ready()
         if images:
             if not self._vision_enabled:
                 raise ProviderUnavailableError(
@@ -385,26 +297,6 @@ class OpenAICompatibleProvider:
                 messages.insert(0, {"role": "system", "content": system_prompt})
             return self._run_messages(stage, messages, schema)
         return self._run_stage(stage, system_prompt, user_prompt, schema)
-
-    def cancel(self) -> None:
-        """停止后禁止后续请求，并关闭自有会话以促使当前网络调用尽快返回。"""
-
-        self._cancelled = True
-        if self._owns_session:
-            try:
-                self._session.close()
-            except Exception:
-                pass
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self._owns_session:
-            try:
-                self._session.close()
-            except Exception:
-                pass
 
     def _run_stage(
         self,
@@ -470,71 +362,23 @@ class OpenAICompatibleProvider:
             "and preserve every declared type. Every field declared as "
             "string must contain a JSON string."
         )
-        messages = retry_payload.get("messages")
-        if not isinstance(messages, list):
-            raise ProviderResponseError(
-                "Provider structured retry could not be prepared."
-            )
-        for message in reversed(messages):
-            if not isinstance(message, dict) or message.get("role") != "user":
-                continue
-            content = message.get("content")
-            if isinstance(content, str):
-                message["content"] = f"{content}\n\n{instruction}"
-                return retry_payload
-            if isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        part["text"] = (
-                            f"{part.get('text', '')}\n\n{instruction}"
-                        )
-                        return retry_payload
-            break
-        raise ProviderResponseError(
-            "Provider structured retry could not be prepared."
-        )
+        try:
+            _append_instruction(retry_payload["messages"], instruction)
+        except (KeyError, TypeError, ValueError):
+            raise ProviderResponseError("Provider structured retry could not be prepared.") from None
+        return retry_payload
 
     def _endpoint(self) -> str:
         return f"{self._base_url}/chat/completions"
 
     def _post(self, payload: dict[str, Any]):
-        if self._closed or self._cancelled:
-            raise ProviderUnavailableError(
-                f"{self.name.value} provider is closed."
-            )
-        if not self._base_url_valid:
-            raise ProviderUnavailableError(
-                f"{self.name.value} base URL is invalid."
-            )
-        if not self._api_key:
-            raise ProviderUnavailableError(
-                f"{self.name.value} API credential is not configured."
-            )
-        arguments = {
-            "json": payload,
-            "headers": {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._api_key}",
-            },
-            "timeout": self._timeout_seconds,
-        }
-        response = self._session.post(
-            self._endpoint(),
-            **arguments,
-            **({} if self._owns_session else {"verify": True, "allow_redirects": False}),
+        self._require_ready()
+        return self._post_json(
+            self._endpoint(), payload,
+            {"Content-Type": "application/json", "Authorization": f"Bearer {self._api_key}"},
+            self._timeout_seconds,
+            redirect_error="Provider refused a credential-bearing redirect.",
         )
-        # requests 的真实响应状态码始终为整数；这里保留类型判断，兼容测试替身。
-        status_code = getattr(response, "status_code", None)
-        if isinstance(status_code, int) and 300 <= status_code <= 399:
-            raise ProviderUnavailableError(
-                "Provider refused a credential-bearing redirect."
-            )
-        if self._cancelled:
-            raise ProviderUnavailableError(
-                f"{self.name.value} provider is closed."
-            )
-        response.raise_for_status()
-        return response
 
     @staticmethod
     def _extract_data(
@@ -563,68 +407,6 @@ class OpenAICompatibleProvider:
             self._preset == OpenAICompatiblePreset.deepseek
             and self._response_format_mode != ResponseFormatMode.json_object
         )
-
-    def _validated_prompts(
-        self,
-        request: SectionAIRequest,
-    ) -> dict[str, str]:
-        try:
-            prompts = {name: request.prompts[name] for name in _PROMPT_NAMES}
-            for name, template in prompts.items():
-                PromptCatalog.validate(name, template)
-            placeholder_values = {
-                "image_understanding": {
-                    "section_title": request.section_title,
-                    "image_count": len(request.images),
-                },
-                "component_matching": {
-                    "requirement": (
-                        f"{request.section_title}\n\n"
-                        f"{request.section_content}\n\n[]"
-                    ),
-                    "component_names": json.dumps(
-                        list(request.component_names),
-                        ensure_ascii=False,
-                    ),
-                },
-                "case_generation_system": {
-                    "field_specs": json.dumps(
-                        request.field_specs,
-                        ensure_ascii=False,
-                    ),
-                },
-                "case_generation_user": {
-                    "section_title": request.section_title,
-                    "section_content": request.section_content,
-                    "image_findings": "[]",
-                    "matched_components": "[]",
-                    "matched_templates": "{}",
-                },
-            }
-            for name, template in prompts.items():
-                PromptCatalog.render(
-                    name,
-                    template,
-                    **placeholder_values[name],
-                )
-            return prompts
-        except Exception:
-            raise ProviderResponseError(
-                f"{self.name.value} prompt configuration is invalid."
-            ) from None
-
-    def _render_prompt(
-        self,
-        name: str,
-        template: str,
-        **values: object,
-    ) -> str:
-        try:
-            return PromptCatalog.render(name, template, **values)
-        except Exception:
-            raise ProviderResponseError(
-                f"{self.name.value} prompt configuration is invalid."
-            ) from None
 
     def _vision_skip_detail(
         self,
@@ -681,38 +463,11 @@ class OpenAICompatibleProvider:
         schema: dict[str, Any],
     ) -> list[dict[str, Any]]:
         prepared = deepcopy(messages)
-        instruction = (
-            "Return JSON matching this schema: "
-            + json.dumps(
-                schema,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-        )
-        example = _schema_example(schema)
-        _validate_against_schema(example, schema)
-        instruction += (
-            "\nExample JSON output: "
-            + json.dumps(
-                example,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-        )
-        for message in reversed(prepared):
-            if message.get("role") != "user":
-                continue
-            content = message.get("content")
-            if isinstance(content, str):
-                message["content"] = f"{content}\n\n{instruction}"
-                return prepared
-            if isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        part["text"] = f"{part.get('text', '')}\n\n{instruction}"
-                        return prepared
-            break
-        raise ValueError("a user text prompt is required")
+        instruction = next((text for public, text in _PUBLIC_INSTRUCTIONS if schema == public), None)
+        if instruction is None:
+            instruction = _schema_instruction(schema)
+        _append_instruction(prepared, instruction)
+        return prepared
 
     def _payload(
         self,

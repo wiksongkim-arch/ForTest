@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from collections.abc import Callable
@@ -242,20 +243,31 @@ class SettingsRepository:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = FileLock(str(path) + ".lock")
+        self._last_read: tuple[bytes, AppSettings] | None = None
 
     def _load_unlocked(self) -> AppSettings:
-        if not self.path.exists():
+        try:
+            content = self.path.read_bytes()
+        except FileNotFoundError:
+            self._last_read = None
             return default_settings()
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        # 只在本实例复用当前版本的已校验冻结模型，不留原文和密钥快照。
+        # 每次都在文件锁内重读字节，能识别同大小、同时间戳的跨进程替换。
+        digest = hashlib.sha256(content).digest()
+        if self._last_read is not None and self._last_read[0] == digest:
+            return self._last_read[1]
+        self._last_read = None
+        raw = json.loads(content.decode("utf-8"))
         payload = migrate_payload(raw)
         library = PromptLibrarySettings.model_validate(
             payload.get("prompt_library", {})
         )
-        payload["prompt_library"] = library.model_dump(mode="python")
-        payload["prompts"] = resolve_prompt_settings(library).model_dump(
-            mode="python"
-        )
-        return materialize_settings(AppSettings.model_validate(payload))
+        payload["prompt_library"] = library
+        payload["prompts"] = resolve_prompt_settings(library)
+        settings = AppSettings.model_validate(payload)
+        if raw.get("schema_version") == CURRENT_SCHEMA_VERSION:
+            self._last_read = digest, settings
+        return settings
 
     def _write_unlocked(self, settings: AppSettings) -> AppSettings:
         validated = AppSettings.model_validate(settings.model_dump())
@@ -272,6 +284,7 @@ class SettingsRepository:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp_path, self.path)
+            self._last_read = None
         finally:
             temp_path.unlink(missing_ok=True)
         return normalized
@@ -295,5 +308,5 @@ class SettingsRepository:
             candidate = mutator(current)
             if not isinstance(candidate, AppSettings):
                 raise TypeError("mutator 必须返回 AppSettings")
-            validated = AppSettings.model_validate(candidate.model_dump())
-            return self._write_unlocked(validated)
+            # 唯一写入入口已负责递归验证变更后的完整模型。
+            return self._write_unlocked(candidate)

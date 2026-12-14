@@ -20,7 +20,7 @@ from backend.ai.types import (
 from backend.api import routes
 from backend.api.routes import GenerateRequest
 from backend.api.settings_routes import RuntimeDependencies
-from backend.core.generator import TestCaseGenerator
+from backend.core.generator import TestCaseGenerator as CaseGenerator
 from backend.settings.defaults import default_settings
 from backend.settings.models import (
     AppSettings,
@@ -177,7 +177,7 @@ def make_generator(
     output_writer=None,
     task_snapshot=None,
 ):
-    return TestCaseGenerator(
+    return CaseGenerator(
         snapshot=task_snapshot or snapshot(),
         provider=provider or fake_provider(),
         template_loader=template_loader or fake_template_loader(),
@@ -188,6 +188,26 @@ def make_generator(
 
 
 class GeneratorProviderTests(unittest.TestCase):
+    def test_frozen_template_is_shared_only_inside_the_current_run(self):
+        """同次生成共享深度冻结数据，重试时从模板重新读取，历史请求保持不变。"""
+
+        loader = fake_template_loader()
+        provider = fake_provider()
+        generator = make_generator(
+            provider=provider, template_loader=loader,
+            document_service=fake_document_service("# 甲\n按钮\n# 乙\n输入框"),
+        )
+        self.assertTrue(generator.generate(PRD_URL)["success"])
+        first, second = [call.args[0] for call in provider.process_section.call_args_list]
+        self.assertIs(first.component_templates, second.component_templates)
+        with self.assertRaises(TypeError):
+            second.component_templates["按钮"][0]["用例步骤"] = "不可修改"
+        loader.load_template.return_value["components"]["按钮"][0]["用例步骤"] = "外部编辑"
+        self.assertTrue(generator.generate(PRD_URL)["success"])
+        newest = provider.process_section.call_args.args[0]
+        self.assertEqual(newest.component_templates["按钮"][0]["用例步骤"], "外部编辑")
+        self.assertEqual(first.component_templates["按钮"][0]["用例步骤"], "点击")
+
     def test_document_is_read_once_before_template_loading(self):
         events = []
         names = []
@@ -290,7 +310,7 @@ class GeneratorProviderTests(unittest.TestCase):
             "OSSAccessKeyId=test&Signature=abc%2Bdef%3D"
         )
 
-        extracted = TestCaseGenerator._extract_images_from_text(
+        extracted = CaseGenerator._extract_images_from_text(
             f'![architecture]({signed_url} "")'
         )
 
@@ -309,8 +329,8 @@ ROOT_BODY_B_404
 ## Child B
 CHILD_BODY_B_505"""
 
-        parsed = TestCaseGenerator._split_by_headers(text)
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        parsed = CaseGenerator._split_by_headers(text)
+        sections = CaseGenerator._sections_for_document(text, "Document")
 
         self.assertEqual(len(parsed), 5)
         self.assertEqual(len(sections), 5)
@@ -336,10 +356,10 @@ two-body
 ## Three
 three-body"""
 
-        parsed = TestCaseGenerator._split_by_headers(text)
+        parsed = CaseGenerator._split_by_headers(text)
 
         self.assertEqual(
-            TestCaseGenerator._sections_for_document(text, "Document"),
+            CaseGenerator._sections_for_document(text, "Document"),
             parsed,
         )
 
@@ -350,7 +370,7 @@ three-body"""
             "child\n###### `Leaf`\nleaf"
         )
 
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        sections = CaseGenerator._sections_for_document(text, "Document")
 
         self.assertEqual(
             [section["title"] for section in sections],
@@ -365,7 +385,7 @@ three-body"""
             f"- requirement-{index}" for index in range(25)
         )
 
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        sections = CaseGenerator._sections_for_document(text, "Document")
 
         self.assertEqual(len(sections), 2)
         self.assertEqual(len(sections[0]["content"].splitlines()), 24)
@@ -396,8 +416,8 @@ three-body"""
                 )
         text = "\n".join(lines)
 
-        parsed = TestCaseGenerator._split_by_headers(text)
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        parsed = CaseGenerator._split_by_headers(text)
+        sections = CaseGenerator._sections_for_document(text, "Document")
 
         self.assertEqual(len(parsed), 43)
         self.assertEqual(len(sections), 43)
@@ -415,7 +435,7 @@ three-body"""
             f"## Second child\n{second_child_body}"
         )
 
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        sections = CaseGenerator._sections_for_document(text, "Document")
 
         self.assertEqual(len(sections), 3)
         self.assertTrue(
@@ -449,9 +469,9 @@ three-body"""
             f"## Second child\nsecond-child-body {second_child_images}"
         )
 
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        sections = CaseGenerator._sections_for_document(text, "Document")
         visible_by_group = [
-            TestCaseGenerator._section_image_urls(section, ())
+            CaseGenerator._section_image_urls(section, ())
             for section in sections
         ]
 
@@ -480,9 +500,9 @@ three-body"""
             f"second-body ![second-body]({image_urls[6]})"
         )
 
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        sections = CaseGenerator._sections_for_document(text, "Document")
         visible_by_group = [
-            TestCaseGenerator._section_image_urls(section, ())
+            CaseGenerator._section_image_urls(section, ())
             for section in sections
         ]
 
@@ -490,10 +510,10 @@ three-body"""
         self.assertTrue(all(len(urls) <= 5 for urls in visible_by_group))
         self.assertEqual(
             {url for urls in visible_by_group for url in urls},
-            set(TestCaseGenerator._extract_images_from_text(text)),
+            set(CaseGenerator._extract_images_from_text(text)),
         )
         self.assertEqual(
-            set(TestCaseGenerator._extract_images_from_text(text)),
+            set(CaseGenerator._extract_images_from_text(text)),
             set(image_urls),
         )
 
@@ -509,8 +529,8 @@ three-body"""
             "BODY_TOKEN_202"
         )
 
-        legacy = TestCaseGenerator._split_by_headers(text)
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        legacy = CaseGenerator._split_by_headers(text)
+        sections = CaseGenerator._sections_for_document(text, "Document")
         combined = "\n".join(
             f"{section['title']}\n{section['content']}"
             for section in sections
@@ -518,7 +538,7 @@ three-body"""
         visible = {
             url
             for section in sections
-            for url in TestCaseGenerator._section_image_urls(section, ())
+            for url in CaseGenerator._section_image_urls(section, ())
         }
 
         self.assertEqual(
@@ -552,9 +572,9 @@ three-body"""
         ]
         text = "# Root\n" + "\n".join(source_lines)
 
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        sections = CaseGenerator._sections_for_document(text, "Document")
         visible_by_group = [
-            TestCaseGenerator._section_image_urls(section, ())
+            CaseGenerator._section_image_urls(section, ())
             for section in sections
         ]
         combined = "\n".join(section["content"] for section in sections)
@@ -572,7 +592,7 @@ three-body"""
         source_lines = [character * 5_000 for character in ("A", "B", "C")]
         text = "# Root\n" + "\n".join(source_lines)
 
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        sections = CaseGenerator._sections_for_document(text, "Document")
         combined_lines = [
             line
             for section in sections
@@ -582,7 +602,7 @@ three-body"""
         self.assertEqual(len(sections), 2)
         self.assertTrue(
             all(
-                TestCaseGenerator._group_char_count(
+                CaseGenerator._group_char_count(
                     section["title"],
                     section["content"],
                     bool(section["content"].splitlines()),
@@ -608,9 +628,9 @@ three-body"""
             f"child-body ![child]({image_urls[5]})"
         )
 
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        sections = CaseGenerator._sections_for_document(text, "Document")
         visible_by_group = [
-            TestCaseGenerator._section_image_urls(section, ())
+            CaseGenerator._section_image_urls(section, ())
             for section in sections
         ]
 
@@ -641,7 +661,7 @@ three-body"""
             + "\n".join(child_lines)
         )
 
-        sections = TestCaseGenerator._sections_for_document(text, "Document")
+        sections = CaseGenerator._sections_for_document(text, "Document")
 
         self.assertEqual(len(sections), 3)
         for child_line in child_lines:
@@ -675,7 +695,7 @@ three-body"""
         ):
             with self.subTest(text_length=len(text)):
                 with self.assertRaises(ValueError):
-                    TestCaseGenerator._sections_for_document(text, "Document")
+                    CaseGenerator._sections_for_document(text, "Document")
 
         provider = fake_provider()
         document = fake_document_service(f"# Root\n{oversized_line}")
@@ -715,13 +735,13 @@ three-body"""
             document_only[0],
         )
 
-        sections = TestCaseGenerator._sections_for_document(
+        sections = CaseGenerator._sections_for_document(
             text,
             "Document",
             tuple(supplied),
         )
         visible_by_group = [
-            TestCaseGenerator._section_image_urls(
+            CaseGenerator._section_image_urls(
                 section,
                 tuple(section.get("_document_images", ())),
             )

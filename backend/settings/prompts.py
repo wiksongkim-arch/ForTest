@@ -39,9 +39,11 @@ class PromptCatalog:
         return variables
 
     @classmethod
-    def validate(cls, name: str, template: str) -> None:
+    def _checked_variables(cls, name: str, template: str) -> set[str]:
+        """在同一次解析中完成契约检查和渲染准备，不缓存用户自定义提示词。"""
+
         contract = PROMPT_VARIABLES[name]
-        actual = cls.variables(template)
+        actual = _DEFAULT_VARIABLES[template] if template in _DEFAULT_VARIABLES else cls.variables(template)
         allowed = contract["required"] | contract["optional"]
         unknown = actual - allowed
         missing = contract["required"] - actual
@@ -49,11 +51,15 @@ class PromptCatalog:
             raise PromptValidationError(
                 f"{name}: 未知变量={sorted(unknown)}, 缺少变量={sorted(missing)}"
             )
+        return actual
+
+    @classmethod
+    def validate(cls, name: str, template: str) -> None:
+        cls._checked_variables(name, template)
 
     @classmethod
     def render(cls, name: str, template: str, **values: object) -> str:
-        cls.validate(name, template)
-        expected = cls.variables(template)
+        expected = cls._checked_variables(name, template)
         missing_values = expected - values.keys()
         if missing_values:
             raise PromptValidationError(f"{name}: 未提供值={sorted(missing_values)}")
@@ -61,3 +67,10 @@ class PromptCatalog:
             return template.format(**{key: values[key] for key in expected})
         except (KeyError, IndexError, ValueError) as exc:
             raise PromptValidationError(f"{name}: 提示词格式化失败: {exc}") from exc
+
+
+# 内置提示词是公开常量。预先抽取变量，避免每个区块重复遍历相同的长模板。
+# 自定义文案每次就地检查，绝不加入此表。
+_DEFAULT_VARIABLES = {
+    template: PromptCatalog.variables(template) for template in DEFAULT_PROMPTS.values()
+}

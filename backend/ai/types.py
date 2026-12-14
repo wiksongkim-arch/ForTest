@@ -109,6 +109,10 @@ class _FrozenList(list):
 
 
 def _deep_freeze(value: Any) -> Any:
+    # 同一生成任务的请求只替换标题、正文和图片。已深度冻结的模板、规则和提示词
+    # 可安全共享，外部传入的普通字典和列表仍先递归复制，中间结果不进入全局缓存。
+    if type(value) in (_FrozenDict, _FrozenList):
+        return value
     if isinstance(value, Mapping):
         return _FrozenDict(
             (key, _deep_freeze(nested)) for key, nested in value.items()
@@ -135,23 +139,9 @@ class SectionAIRequest:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "images", tuple(self.images))
-        object.__setattr__(
-            self,
-            "component_names",
-            tuple(self.component_names),
-        )
-        object.__setattr__(self, "field_specs", _deep_freeze(self.field_specs))
-        object.__setattr__(
-            self,
-            "component_templates",
-            _deep_freeze(self.component_templates),
-        )
-        object.__setattr__(self, "prompts", _deep_freeze(self.prompts))
-        object.__setattr__(
-            self,
-            "output_schema",
-            _deep_freeze(self.output_schema),
-        )
+        object.__setattr__(self, "component_names", tuple(self.component_names))
+        for name in ("field_specs", "component_templates", "prompts", "output_schema"):
+            object.__setattr__(self, name, _deep_freeze(getattr(self, name)))
 
 
 @dataclass(frozen=True)

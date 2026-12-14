@@ -9,6 +9,7 @@ import requests
 
 from backend.ai.base import ProviderUnavailableError
 from backend.ai.codex_provider import CodexProvider
+from backend.security.url_validation import validate_ai_base_url
 from backend.settings.models import (
     MiniMaxSettings,
     OpenAICompatibleSettings,
@@ -27,56 +28,67 @@ def _minimax_models_endpoint(base_url: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
+def _legacy_catalog(
+    settings: MiniMaxSettings | OpenAICompatibleSettings,
+    api_key: str | None,
+    session: Any,
+    *,
+    minimax: bool,
+) -> list[dict[str, Any]]:
+    """旧 API 共用目录读取、脱敏与去重；保留各自的数量上限、路径和响应字段。"""
+
+    label = "MiniMax" if minimax else "OpenAI 兼容"
+    channel = "MiniMax " if minimax else "OpenAI 兼容通道"
+    failure = "MiniMax 模型列表获取失败。" if minimax else "OpenAI 兼容模型列表获取失败。"
+    key = api_key.strip() if isinstance(api_key, str) else ""
+    if not key:
+        raise ProviderUnavailableError(f"{label} API Key 未配置，无法刷新模型列表。")
+    try:
+        base = validate_ai_base_url(settings.base_url)
+        endpoint = _minimax_models_endpoint(base) if minimax else f"{base}/models"
+        response = session.get(
+            endpoint, headers={"Authorization": f"Bearer {key}"},
+            timeout=min(float(settings.timeout_seconds), 30.0), allow_redirects=False,
+        )
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int) and 300 <= status < 400:
+            raise ValueError("不允许携带密钥重定向")
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError):
+        raise ProviderUnavailableError(failure) from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise ProviderUnavailableError(f"{channel}返回了无效的模型列表。")
+
+    models = {}
+    for item in payload["data"][:200 if minimax else 500]:
+        if not isinstance(item, dict):
+            continue
+        model = str(item.get("id") or "").strip()
+        if not model or len(model) > 128 or model in models or key in model or not model.isprintable():
+            continue
+        entry = {
+            "id": model, "label": model, "description": "",
+            "is_default": not minimax and model == settings.model,
+            "reasoning_efforts": [],
+        }
+        if not minimax:
+            entry["speed_tiers"] = []
+        models[model] = entry
+    if not models:
+        raise ProviderUnavailableError(f"{channel}未返回可用模型。")
+    return list(models.values())
+
+
 def list_minimax_models(
     settings: MiniMaxSettings,
     api_key: str | None,
     *,
     session: Any = requests,
 ) -> list[dict[str, Any]]:
-    """Read the account-visible OpenAI-compatible MiniMax model list."""
+    """读取当前 MiniMax 账号可用的模型，不跟随重定向。"""
 
-    if not isinstance(api_key, str) or not api_key.strip():
-        raise ProviderUnavailableError(
-            "MiniMax API Key 未配置，无法刷新模型列表。"
-        )
-    try:
-        response = session.get(
-            _minimax_models_endpoint(settings.base_url),
-            headers={"Authorization": f"Bearer {api_key.strip()}"},
-            timeout=min(float(settings.timeout_seconds), 30.0),
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        raise ProviderUnavailableError(
-            "MiniMax 模型列表获取失败。"
-        ) from exc
-    if not isinstance(payload, dict) or not isinstance(
-        payload.get("data"), list
-    ):
-        raise ProviderUnavailableError("MiniMax 返回了无效的模型列表。")
-
-    models: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for item in payload["data"][:200]:
-        if not isinstance(item, dict):
-            continue
-        model_id = str(item.get("id") or "").strip()
-        if not model_id or len(model_id) > 128 or model_id in seen:
-            continue
-        seen.add(model_id)
-        models.append(
-            {
-                "id": model_id,
-                "label": model_id,
-                "description": "",
-                "is_default": False,
-                "reasoning_efforts": [],
-            }
-        )
-    if not models:
-        raise ProviderUnavailableError("MiniMax 未返回可用模型。")
-    return models
+    return _legacy_catalog(settings, api_key, session, minimax=True)
 
 
 def list_openai_compatible_models(
@@ -87,47 +99,7 @@ def list_openai_compatible_models(
 ) -> list[dict[str, Any]]:
     """读取当前 OpenAI 兼容通道公开给该密钥的模型目录。"""
 
-    if not isinstance(api_key, str) or not api_key.strip():
-        raise ProviderUnavailableError(
-            "OpenAI 兼容 API Key 未配置，无法刷新模型列表。"
-        )
-    endpoint = f"{settings.base_url.rstrip('/')}/models"
-    try:
-        response = session.get(
-            endpoint,
-            headers={"Authorization": f"Bearer {api_key.strip()}"},
-            timeout=min(float(settings.timeout_seconds), 30.0),
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        raise ProviderUnavailableError(
-            "OpenAI 兼容模型列表获取失败。"
-        ) from exc
-    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-        raise ProviderUnavailableError("OpenAI 兼容通道返回了无效的模型列表。")
-    models: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for item in payload["data"][:500]:
-        if not isinstance(item, dict):
-            continue
-        model_id = str(item.get("id") or "").strip()
-        if not model_id or len(model_id) > 128 or model_id in seen:
-            continue
-        seen.add(model_id)
-        models.append(
-            {
-                "id": model_id,
-                "label": model_id,
-                "description": "",
-                "is_default": model_id == settings.model,
-                "reasoning_efforts": [],
-                "speed_tiers": [],
-            }
-        )
-    if not models:
-        raise ProviderUnavailableError("OpenAI 兼容通道未返回可用模型。")
-    return models
+    return _legacy_catalog(settings, api_key, session, minimax=False)
 
 
 def list_provider_models(

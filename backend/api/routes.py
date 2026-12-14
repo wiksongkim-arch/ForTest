@@ -27,8 +27,7 @@ from backend.security.redaction import redact_log_text, redact_text
 from backend.settings.models import ProviderName, SettingsSnapshot
 from backend.settings.service import SettingsService
 from services.dingtalk_mcp import DingTalkMCPService, extract_node_id
-from services.dingtalk_output import DingTalkOutputWriter
-from services.dingtalk_output import LocalTemplateOutputWriter
+from services.dingtalk_output import DingTalkOutputWriter, LocalTemplateOutputWriter, OutputWriteResult
 from services.dingtalk_spreadsheet import DingTalkSpreadSheetMCPService
 from services.requirement_documents import (
     DingTalkRequirementDocumentReader,
@@ -562,11 +561,11 @@ def discard_terminal_task(task_id: str) -> bool:
         return True
 
 
-@router.post("/recover-output")
-def recover_output(
-    request: RecoverOutputRequest,
-    dependencies: RuntimeDependencies = Depends(get_runtime_dependencies),
-) -> dict[str, Any]:
+def _recover_existing(
+    dependencies: RuntimeDependencies, node_id: str, count: int,
+) -> OutputWriteResult:
+    """直接恢复和失败任务重试共用实时配置校验、只读回验和本地备份。"""
+
     snapshot = dependencies.service.snapshot()
     document_mcp_url = snapshot.secrets.reveal("document_mcp_url")
     spreadsheet_mcp_url = snapshot.secrets.reveal("spreadsheet_mcp_url")
@@ -584,10 +583,9 @@ def recover_output(
         output_folder_url=snapshot.settings.document.output_folder_url,
     )
     try:
-        node_id = extract_node_id(request.node_id)
-        output = writer.recover_existing(
-            node_id,
-            request.expected_case_count,
+        return writer.recover_existing(
+            extract_node_id(node_id),
+            count,
             snapshot.settings.document.local_output_dir,
         )
     except Exception as exc:
@@ -595,6 +593,14 @@ def recover_output(
             status_code=502,
             detail=f"钉钉已有输出重新验收失败（{type(exc).__name__}）",
         ) from None
+
+
+@router.post("/recover-output")
+def recover_output(
+    request: RecoverOutputRequest,
+    dependencies: RuntimeDependencies = Depends(get_runtime_dependencies),
+) -> dict[str, Any]:
+    output = _recover_existing(dependencies, request.node_id, request.expected_case_count)
     return {
         "status": "partial_failure" if output.partial_failure else "completed",
         "result": {
@@ -628,34 +634,7 @@ def retry_output_verification(
     if not original.node_id or not original.dingtalk_doc_url:
         raise HTTPException(status_code=409, detail="失败任务没有可重新验收的钉钉输出")
 
-    snapshot = dependencies.service.snapshot()
-    document_mcp_url = snapshot.secrets.reveal("document_mcp_url")
-    spreadsheet_mcp_url = snapshot.secrets.reveal("spreadsheet_mcp_url")
-    if not document_mcp_url or not spreadsheet_mcp_url:
-        raise HTTPException(status_code=422, detail="钉钉 MCP 配置不完整")
-    if not (
-        snapshot.settings.document.document_template_url
-        and snapshot.settings.document.output_folder_url
-    ):
-        raise HTTPException(status_code=422, detail="钉钉输出模板配置不完整")
-    writer = DingTalkOutputWriter(
-        document_service=DingTalkMCPService(document_mcp_url),
-        spreadsheet_service=DingTalkSpreadSheetMCPService(spreadsheet_mcp_url),
-        document_template_url=snapshot.settings.document.document_template_url,
-        output_folder_url=snapshot.settings.document.output_folder_url,
-    )
-    try:
-        output = writer.recover_existing(
-            original.node_id,
-            original.test_cases_count,
-            snapshot.settings.document.local_output_dir,
-        )
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"钉钉已有输出重新验收失败（{type(exc).__name__}）",
-        ) from None
-
+    output = _recover_existing(dependencies, original.node_id, original.test_cases_count)
     fallback_count = original.provider_usage.fallback_count
     partial = bool(output.partial_failure or fallback_count)
     if output.partial_failure:
@@ -716,29 +695,17 @@ def _construct_task(
             spreadsheet_factory=dependencies.spreadsheet_factory,
         )
         return snapshot, provider, decision, generator
-    except GenerationConfigurationError as exc:
-        if generator is not None:
-            _safe_close(generator)
-        if provider is not None:
-            _safe_close(provider)
-        raise HTTPException(status_code=422, detail=redact_text(exc)) from None
-    except ProviderUnavailableError:
-        if generator is not None:
-            _safe_close(generator)
-        if provider is not None:
-            _safe_close(provider)
-        raise HTTPException(status_code=502, detail="AI Provider 不可用") from None
-    except HTTPException:
-        if generator is not None:
-            _safe_close(generator)
-        if provider is not None:
-            _safe_close(provider)
-        raise
     except Exception as exc:
         if generator is not None:
             _safe_close(generator)
         if provider is not None:
             _safe_close(provider)
+        if isinstance(exc, HTTPException):
+            raise
+        if isinstance(exc, GenerationConfigurationError):
+            raise HTTPException(status_code=422, detail=redact_text(exc)) from None
+        if isinstance(exc, ProviderUnavailableError):
+            raise HTTPException(status_code=502, detail="AI Provider 不可用") from None
         raise HTTPException(
             status_code=500,
             detail=f"生成依赖构造失败（{type(exc).__name__}）",

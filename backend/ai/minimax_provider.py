@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import Any
 
 from backend.ai.openai_compatible_provider import OpenAICompatibleProvider
-from backend.ai.types import ProviderHealth
 from backend.settings.models import (
     MiniMaxSettings,
     OpenAICompatibleSettings,
@@ -28,9 +27,6 @@ class MiniMaxProvider(OpenAICompatibleProvider):
             vision_enabled=settings.vision_enabled,
         )
         super().__init__(compatible_settings, api_key, session=session)
-
-    def health_check(self) -> ProviderHealth:
-        return super().health_check()
 
     def _endpoint(self) -> str:
         return f"{self._base_url}/v1/text/chatcompletion_v2"
