@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+from windows_native.document_i18n import DOCUMENT_EN_US, DOCUMENT_ZH_TW
+
 
 @dataclass(frozen=True)
 class LanguageInfo:
@@ -778,6 +780,18 @@ _ZH_TW.update(
         "正在刷新 Codex 模型…": "正在重新整理 Codex 模型…",
         "已刷新 {count} 个模型": "已重新整理 {count} 個模型",
         "模型刷新失败：{message}": "模型重新整理失敗：{message}",
+        "已刷新 {count} 个模型。当前 ID 不在目录中，可下拉选择或保留手填值。": "已重新整理 {count} 個模型。目前的 ID 不在目錄中，可從清單選取或保留手動輸入值。",
+        "当前模型不在账号目录中，请编辑配置并刷新模型": "目前的模型不在帳號目錄中，請編輯設定並重新整理模型",
+        "API Key 未配置": "尚未設定 API Key",
+        "输入 API Key 后可刷新模型": "輸入 API Key 後可重新整理模型",
+        "请先填写有效的 API Key 并取消清除选项": "請先填寫有效的 API Key 並取消清除選項",
+        "请填写不含凭据、查询参数和片段的 HTTPS API 地址": "請填寫不含憑證、查詢參數和片段的 HTTPS API 位址",
+        "连接检测失败（{reason}）": "連線檢測失敗（{reason}）",
+        "模型目录拒绝跨域重定向": "模型目錄拒絕跨網域重新導向",
+        "连接成功，但模型目录为空或格式异常": "連線成功，但模型目錄為空或格式異常",
+        "模型目录分页异常": "模型目錄分頁異常",
+        "AI 配置不存在": "AI 設定不存在",
+        "AI 配置不存在或已进入回收站": "AI 設定不存在或已移至資源回收筒",
         "至少一条检测通过的配置": "至少一筆檢測通過的設定",
         "已完成 {complete}/{total} 项": "已完成 {complete}/{total} 項",
         "缺少：{items}": "缺少：{items}",
@@ -906,6 +920,18 @@ _EN_US.update(
         "正在刷新 Codex 模型…": "Refreshing Codex models…",
         "已刷新 {count} 个模型": "Refreshed {count} models",
         "模型刷新失败：{message}": "Failed to refresh models: {message}",
+        "已刷新 {count} 个模型。当前 ID 不在目录中，可下拉选择或保留手填值。": "Loaded {count} models. This ID is not listed. Select a model or keep your entry.",
+        "当前模型不在账号目录中，请编辑配置并刷新模型": "This model is not listed for your account. Edit the configuration and refresh models.",
+        "API Key 未配置": "Enter an API key first.",
+        "输入 API Key 后可刷新模型": "Enter an API key to refresh models",
+        "请先填写有效的 API Key 并取消清除选项": "Enter a valid API key and uncheck the option to clear it.",
+        "请填写不含凭据、查询参数和片段的 HTTPS API 地址": "Enter an HTTPS API URL without credentials, query parameters, or fragments.",
+        "连接检测失败（{reason}）": "Connection failed ({reason})",
+        "模型目录拒绝跨域重定向": "The model catalog request blocked a redirect.",
+        "连接成功，但模型目录为空或格式异常": "Connected, but the model list was empty or invalid.",
+        "模型目录分页异常": "The model catalog returned invalid pagination.",
+        "AI 配置不存在": "AI configuration not found.",
+        "AI 配置不存在或已进入回收站": "This AI configuration is missing or in the recycle bin.",
         "至少一条检测通过的配置": "At least one tested and passing configuration",
         "已完成 {complete}/{total} 项": "{complete}/{total} complete",
         "缺少：{items}": "Missing: {items}",
@@ -1205,12 +1231,12 @@ _EN_US.update(
         "插入规则节点": "Insert Rule Node",
         "目标字段": "Target Field",
         "来源字段": "Source Field",
-        "保存规则与映射": "Save Rules & Mapping",
-        "规则与映射": "Rules & Mapping",
+        "保存规则与映射": "Save Rules and Mapping",
+        "规则与映射": "Rules and Mapping",
         "添加脱敏样例": "Add Redacted Sample",
         "运行样例测试": "Run Sample Tests",
         "部署前至少需要一个脱敏样例。": "At least one redacted sample is required before deployment.",
-        "样例与测试": "Samples & Tests",
+        "样例与测试": "Samples and Tests",
         "事件 ID": "Event ID",
         "消息类型": "Message Type",
         "期望输出": "Expected Output",
@@ -1442,6 +1468,17 @@ _EN_US.update({
     "暂时无法连接官方目录，已保留缓存和本地版本，请稍后重试": "Official catalog unavailable. Cached and local versions are retained. Please try again later.",
     "暂时无法连接官方目录，已显示内置和已安装版本，请稍后重试": "Official catalog unavailable. Showing bundled and installed versions. Please try again later.",
 })
+
+# 在构建反向翻译索引前合并独立页面词条，以支持窗口内连续切换语言。
+_ZH_TW.update(DOCUMENT_ZH_TW)
+_EN_US.update(DOCUMENT_EN_US)
+_BIND_EVENT_HINT = "尚未绑定事件 ID。请选择专用文本字段，再点击“应用目标绑定”。"
+_ZH_TW["检测到 {total} 个字段，其中 {writable} 个可写；目标绑定仅显示 {text} 个文本字段，全部可写字段在下方字段映射中选择。"] = (
+    "偵測到 {total} 個欄位，其中 {writable} 個可寫。目標綁定僅顯示 {text} 個文字欄位，下方的欄位對應可選擇所有可寫欄位。"
+)
+_ZH_TW["应用目标绑定"] = "套用目標綁定"
+_ZH_TW[_BIND_EVENT_HINT] = "尚未綁定事件 ID。請選擇專用文字欄位，再按一下「套用目標綁定」。"
+_EN_US[_BIND_EVENT_HINT] = "No event ID is bound. Select a dedicated text field, then click “Apply Target Binding”."
 
 _CATALOGS = {"zh_TW": _ZH_TW, "en_US": _EN_US}
 

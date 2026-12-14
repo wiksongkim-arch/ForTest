@@ -23,8 +23,12 @@ from windows_native.update_service import UpdateService
 install_hidden_subprocess_policy()
 
 from backend.ai.registry import build_provider_registry  # noqa: E402
+from backend.security.url_validation import validate_ai_base_url  # noqa: E402
 from backend.ai.codex_provider import CodexProvider  # noqa: E402
-from backend.ai.configuration_health import test_cloud_configuration  # noqa: E402
+from backend.ai.configuration_health import (  # noqa: E402
+    fetch_cloud_catalog,
+    test_cloud_configuration,
+)
 from backend.ai.provider_specs import (  # noqa: E402
     PROVIDER_SPEC_BY_ID,
     provider_specs_view,
@@ -169,6 +173,31 @@ class NativeService:
             DocumentUpdate.model_validate(normalized),
         )
         return self.get_document()
+
+    def check_document_mcp(self, values: dict[str, Any]) -> dict[str, str]:
+        """只查询工具目录，不创建文件；已保存的密钥始终留在业务层。"""
+
+        checks = {}
+        for role, factory, required in (
+            ("document", self.dependencies.document_factory, {"get_document_content"}),
+            ("spreadsheet", self.dependencies.spreadsheet_factory, {"get_all_sheets"}),
+        ):
+            key = f"{role}_mcp_url"
+            if values.get(f"clear_{key}"):
+                checks[role] = "missing"
+                continue
+            try:
+                url = values.get(key) or self.settings.get_secret(key)[0]
+                if not url:
+                    checks[role] = "missing"
+                    continue
+                tools = factory(url).list_tools()
+                names = {item.get("name") for item in tools if isinstance(item, dict)}
+                checks[role] = "ok" if required <= names else "mismatch"
+            except Exception:
+                # 对端响应和底层网络异常可能带完整请求地址，只返回状态。
+                checks[role] = "error"
+        return checks
 
     def test_document(self, values: dict[str, Any]) -> dict[str, Any]:
         normalized = dict(values)
@@ -509,6 +538,8 @@ class NativeService:
         payload.setdefault("name", spec.label)
         payload.setdefault("model", spec.default_model)
         payload.setdefault("base_url", spec.base_url)
+        if provider != AIConfigurationProvider.codex:
+            payload["base_url"] = validate_ai_base_url(str(payload["base_url"] or ""))
         payload.setdefault("vision_enabled", spec.vision_enabled)
         payload.setdefault("response_format_mode", spec.response_format_mode.value)
         payload.setdefault(
@@ -711,6 +742,40 @@ class NativeService:
 
     def get_local_codex_runtime_catalog(self) -> dict[str, Any]:
         return self.codex_runtimes.local_catalog()
+
+    def get_cloud_configuration_models(self, values: dict[str, Any]) -> dict[str, Any]:
+        """查询编辑中的厂商目录，不保存草稿、改检测状态或读取其他配置的密钥。"""
+
+        provider = AIConfigurationProvider(values["provider"])
+        if provider == AIConfigurationProvider.codex:
+            raise ValueError("Codex 必须使用本地运行时检测")
+        spec = PROVIDER_SPEC_BY_ID[provider]
+        configuration_id = str(values.get("id") or "").strip()
+        api_key = str(values.get("api_key") or "").strip()
+        if values.get("clear_api_key") or "•" in api_key:
+            raise ValueError("请先填写有效的 API Key 并取消清除选项")
+        # 地址按与保存时相同的 HTTPS 规则校验。拒绝 URL 中的查询串与片段，
+        # 防止鉴权参数误入请求 URL。目录查询无需用户先填对名称或模型。
+        base_url = str(values.get("base_url") or "").strip()
+        if not base_url:
+            raise ValueError("API 地址不能为空")
+        try:
+            draft = AIConfiguration(
+                id=configuration_id or "draft",
+                provider=provider,
+                name=spec.label,
+                model=spec.default_model,
+                base_url=validate_ai_base_url(base_url),
+                timeout_seconds=values.get("timeout_seconds", 300),
+            )
+        except ValueError:
+            raise ValueError("请填写不含凭据、查询参数和片段的 HTTPS API 地址") from None
+        if not api_key and configuration_id:
+            api_key = self.settings.ai_key_for_catalog(draft)
+        result = fetch_cloud_catalog(draft, api_key)
+        if not result.ok:
+            raise ValueError(result.detail)
+        return {"models": list(result.models), "default_model": spec.default_model}
 
     def get_codex_configuration_models(
         self,

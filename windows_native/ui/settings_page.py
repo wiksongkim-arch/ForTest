@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from backend.security.url_validation import validate_ai_base_url
 from windows_native.i18n import tr
 from windows_native.lifecycle import request_application_exit
 from windows_native.ui.appearance_page import AppearancePage
@@ -46,6 +47,14 @@ def _set_combo(combo: SmoothComboBox, value: str) -> None:
     index = combo.findData(value)
     if index >= 0:
         combo.setCurrentIndex(index)
+
+
+def _catalog_message(message: str) -> str:
+    """HTTP 状态码或网络异常名由目录服务生成，单独翻译外围提示。"""
+
+    if message.startswith("连接检测失败（") and message.endswith("）"):
+        return tr("连接检测失败（{reason}）", reason=message.removeprefix("连接检测失败（")[:-1])
+    return tr(message)
 
 
 class AIConfigurationDialog(QDialog):
@@ -68,6 +77,8 @@ class AIConfigurationDialog(QDialog):
         self._custom_cli_path = ""
         self._confirmed_cli_version = ""
         self._cli_operation_busy = False
+        self.catalog_revision = 0
+        self._cloud_model_ids: set[str] = set()
         self.setWindowTitle(
             tr("编辑 AI 配置") if configuration else tr("新增 AI 配置")
         )
@@ -92,6 +103,7 @@ class AIConfigurationDialog(QDialog):
         content.setContentsMargins(4, 4, 10, 4)
         content.setSpacing(12)
         form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         form.setHorizontalSpacing(14)
         form.setVerticalSpacing(10)
         self.form = form
@@ -107,6 +119,8 @@ class AIConfigurationDialog(QDialog):
         model_layout.setContentsMargins(0, 0, 0, 0)
         model_layout.setSpacing(8)
         self.model = SmoothComboBox()
+        # 超长的云模型 ID 由弹层和悬停提示展示，不挤掉窄屏右侧刷新按钮。
+        self.model.MAXIMUM_CONTENT_WIDTH = 200
         self.model.setEditable(True)
         self.model.setInsertPolicy(SmoothComboBox.NoInsert)
         if self.model.lineEdit() is not None:
@@ -123,7 +137,10 @@ class AIConfigurationDialog(QDialog):
         self.base_url.setPlaceholderText("https://")
         self.api_key = QLineEdit()
         self.api_key.setEchoMode(QLineEdit.Password)
-        self.api_key.setPlaceholderText(tr("留空保留已保存值"))
+        has_key = (self.configuration.get("secret_status") or {}).get("configured")
+        self.api_key.setPlaceholderText(tr(
+            "留空保留已保存值" if has_key else "输入 API Key 后可刷新模型"
+        ))
         self.clear_api_key = ThemedCheckBox(tr("清除已保存的 API Key"))
         self.secret_status = status_label()
         self.timeout = ManualSpinBox()
@@ -184,14 +201,15 @@ class AIConfigurationDialog(QDialog):
         form.addRow(tr("CLI 来源"), self.cli_source)
         form.addRow(tr("CLI 路径"), path_control)
         form.addRow(tr("CLI 版本"), version_control)
-        form.addRow(tr("模型"), model_control)
-        form.addRow(tr("推理强度"), self.reasoning)
-        form.addRow(tr("推理速度"), self.speed)
-        form.addRow(tr("最大并发"), self.max_concurrency)
+        # 云模型必须先选择端点和账号，查询按钮按实际操作顺序摆放。
         form.addRow(tr("API 地址"), self.base_url)
         form.addRow(tr("API Key"), self.api_key)
         form.addRow("", self.secret_status)
         form.addRow("", self.clear_api_key)
+        form.addRow(tr("模型"), model_control)
+        form.addRow(tr("推理强度"), self.reasoning)
+        form.addRow(tr("推理速度"), self.speed)
+        form.addRow(tr("最大并发"), self.max_concurrency)
         form.addRow(tr("超时（秒）"), self.timeout)
         form.addRow("", self.vision)
         form.addRow(tr("响应格式"), self.response_format)
@@ -201,6 +219,7 @@ class AIConfigurationDialog(QDialog):
         outer.addWidget(self.scroll_area, 1)
 
         self.form_status = status_label()
+        self.form_status.setTextFormat(Qt.PlainText)
         outer.addWidget(self.form_status)
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.Save | QDialogButtonBox.Cancel
@@ -219,6 +238,27 @@ class AIConfigurationDialog(QDialog):
         self.model.currentTextChanged.connect(self._sync_capabilities)
         self.apply_runtime_catalog(runtime_catalog)
         self._load_configuration()
+        self.base_url.textChanged.connect(self._invalidate_catalog)
+        self.api_key.textChanged.connect(self._invalidate_catalog)
+        self.clear_api_key.toggled.connect(self._invalidate_catalog)
+        self.finished.connect(self._expire_catalog_request)
+
+    def _expire_catalog_request(self) -> None:
+        """地址、账号或窗口变化后，迟到的回调不能再修改界面。"""
+
+        self.catalog_revision += 1
+
+    def _invalidate_catalog(self) -> None:
+        self._expire_catalog_request()
+        self.model_refresh.setEnabled(not self._cli_operation_busy)
+        self.form_status.clear()
+        self._cloud_model_ids.clear()
+        if self.model.count() and self.provider.currentData() != "codex":
+            current = self._current_model_id()
+            self.model.blockSignals(True)
+            self.model.clear()
+            self.model.setEditText(current)
+            self.model.blockSignals(False)
 
     def _current_spec(self) -> dict[str, Any]:
         provider = str(self.provider.currentData() or "")
@@ -240,17 +280,21 @@ class AIConfigurationDialog(QDialog):
         for widget in (
             self.base_url,
             self.api_key,
-            self.secret_status,
             self.clear_api_key,
             self.vision,
             self.response_format,
         ):
             self.form.setRowVisible(widget, not is_codex)
-        self.model_refresh.setVisible(is_codex)
+        self.form.setRowVisible(self.secret_status, not is_codex and bool(self.configuration))
         if not self.configuration:
+            # 切换厂商时不能把前一个厂商的输入密钥或目录带到新端点。
+            self._invalidate_catalog()
+            self.api_key.clear()
+            self.clear_api_key.setChecked(False)
+            self.model.clear()
             self.name.setText(str(spec.get("label") or ""))
-            self._set_model_text(str(spec.get("default_model") or ""))
             self.base_url.setText(str(spec.get("base_url") or ""))
+            self._set_model_text(str(spec.get("default_model") or ""))
             # Codex high-reasoning stages commonly exceed five minutes.  Keep
             # the established 900-second Codex default while cloud providers
             # retain their shorter generic default.
@@ -394,6 +438,13 @@ class AIConfigurationDialog(QDialog):
         combo.blockSignals(False)
 
     def _sync_capabilities(self, _text: str = "") -> None:
+        if self._cloud_model_ids:
+            self.form_status.setText(tr(
+                "已刷新 {count} 个模型"
+                if self._current_model_id() in self._cloud_model_ids
+                else "已刷新 {count} 个模型。当前 ID 不在目录中，可下拉选择或保留手填值。",
+                count=len(self._cloud_model_ids),
+            ))
         rule = self._capability_rule(
             self._current_spec(),
             self._current_model_id(),
@@ -467,6 +518,7 @@ class AIConfigurationDialog(QDialog):
         items = list(catalog.get("models") or [])
         self.model.blockSignals(True)
         self.model.clear()
+        seen: set[str] = set()
         for item in items:
             if isinstance(item, dict):
                 model_id = str(item.get("id") or "").strip()
@@ -474,10 +526,20 @@ class AIConfigurationDialog(QDialog):
             else:
                 model_id = str(item or "").strip()
                 label = model_id
-            if model_id and self.model.findData(model_id) < 0:
+            if model_id and model_id not in seen:
+                seen.add(model_id)
                 self.model.addItem(label, model_id)
-        if current and self.model.findData(current) < 0:
-            self.model.addItem(current, current)
+        # 保留手填项，但不把目录外的旧 ID 冒充账号可用的候选项。
+        if self.provider.currentData() != "codex":
+            self._cloud_model_ids = seen
+            default = str(catalog.get("default_model") or "")
+            wanted = current or (default if default in seen else "")
+            self.model.setCurrentIndex(self.model.findData(wanted))
+            if wanted not in seen:
+                self.model.setEditText(wanted)
+            self.model.blockSignals(False)
+            self._sync_capabilities()
+            return
         self.model.blockSignals(False)
         wanted = current or str(catalog.get("default_model") or "")
         if not wanted and self.model.count():
@@ -559,6 +621,22 @@ class AIConfigurationDialog(QDialog):
         if provider != "codex" and not self.base_url.text().strip():
             self.form_status.setText(tr("API 地址不能为空"))
             return
+        if provider != "codex":
+            try:
+                address = validate_ai_base_url(self.base_url.text())
+            except ValueError as exc:
+                self.form_status.setText(tr(str(exc)))
+                self.base_url.setFocus()
+                return
+            if (
+                (self.configuration.get("secret_status") or {}).get("configured")
+                and address != self.configuration.get("base_url")
+                and not self.api_key.text().strip()
+                and not self.clear_api_key.isChecked()
+            ):
+                self.form_status.setText(tr("修改 AI 提供商或接口地址时必须重新输入 API Key"))
+                self.api_key.setFocus()
+                return
         if (
             provider == "codex"
             and self.cli_source.currentData() == "custom"
@@ -815,7 +893,7 @@ class AIConfigurationsPanel(QWidget):
             else:
                 status_text = tr("未检测")
             status_item = QTableWidgetItem(status_text)
-            status_item.setToolTip(str(item.get("status_detail") or ""))
+            status_item.setToolTip(_catalog_message(str(item.get("status_detail") or "")))
             # 状态值在固定宽度列中水平、垂直居中，提升逐行扫读的一致性。
             status_item.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(row, 3, status_item)
@@ -929,27 +1007,49 @@ class AIConfigurationsPanel(QWidget):
         )
 
     def _refresh_editor_models(self, dialog: AIConfigurationDialog) -> None:
-        dialog.set_cli_operation_busy(True)
-        dialog.form_status.setText(tr("正在刷新 Codex 模型…"))
         # Qt 控件只能在 GUI 线程读取；后台线程只接收不可变的表单快照。
         values = dialog.payload()
+        cloud = values["provider"] != "codex"
+        revision = dialog.catalog_revision
+        if cloud:
+            # 纯查询允许用户继续输入、切换厂商或取消，只有当前请求能回填。
+            dialog.model_refresh.setEnabled(False)
+            dialog.form_status.setText(tr(
+                "正在刷新 {provider} 模型列表…", provider=dialog.provider.currentText()
+            ))
+        else:
+            dialog.set_cli_operation_busy(True)
+            dialog.form_status.setText(tr("正在刷新 Codex 模型…"))
 
         def success(catalog: dict[str, Any]) -> None:
+            if dialog.catalog_revision != revision:
+                return
             dialog.apply_model_catalog(catalog)
-            dialog.form_status.setText(
-                tr(
-                    "已刷新 {count} 个模型",
-                    count=len(catalog.get("models") or []),
-                )
-            )
+            if not cloud:
+                dialog.form_status.setText(tr(
+                    "已刷新 {count} 个模型", count=len(catalog.get("models") or [])
+                ))
+
+        def failure(message: str) -> None:
+            if dialog.catalog_revision == revision:
+                dialog.form_status.setText(tr(
+                    "模型刷新失败：{message}", message=_catalog_message(message)
+                ))
+
+        def finished() -> None:
+            if not cloud:
+                dialog.set_cli_operation_busy(False)
+            elif dialog.catalog_revision == revision:
+                dialog.model_refresh.setEnabled(True)
 
         self.page.run_async(
-            lambda: self.service.get_codex_configuration_models(values),
-            success=success,
-            failure=lambda message: dialog.form_status.setText(
-                tr("模型刷新失败：{message}", message=message)
+            lambda: (
+                self.service.get_cloud_configuration_models(values)
+                if cloud else self.service.get_codex_configuration_models(values)
             ),
-            finished=lambda: dialog.set_cli_operation_busy(False),
+            success=success,
+            failure=failure,
+            finished=finished,
         )
 
     def _open_editor(self, item: dict[str, Any] | None) -> None:
@@ -973,7 +1073,10 @@ class AIConfigurationsPanel(QWidget):
         dialog.model_refresh_requested.connect(
             lambda: self._refresh_editor_models(dialog)
         )
-        if dialog.exec() != QDialog.Accepted:
+        accepted = dialog.exec() == QDialog.Accepted
+        # 释放父窗口持有的编辑器，避免明文输入长期残留在隐藏控件中。
+        dialog.deleteLater()
+        if not accepted:
             return
         # 对话框关闭前在 GUI 线程捕获值，后台保存不得直接访问 Qt 控件。
         values = dialog.payload()
@@ -1023,9 +1126,12 @@ class AIConfigurationsPanel(QWidget):
                 for item in updated.get("configurations") or []
             ]
             self.apply_view(updated)
-            self.status.setText(
-                tr("检测通过") if result.get("ok") else tr("检测异常")
-            )
+            if not result.get("ok") and result.get("models"):
+                self.status.setText(tr("当前模型不在账号目录中，请编辑配置并刷新模型"))
+            else:
+                self.status.setText(
+                    tr("检测通过") if result.get("ok") else tr("检测异常")
+                )
             # 配置向导以“检测通过”为完成条件，检测结果变化后立即同步徽标。
             self.configuration_changed.emit()
 

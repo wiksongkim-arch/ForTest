@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
+import pytest
+
 from backend.settings.secrets import MemorySecretStore
 from backend.settings.service import SettingsService, ai_configuration_secret_name
 from backend.settings.store import SettingsRepository
@@ -115,3 +119,57 @@ def test_codex_model_refresh_uses_selected_cli_without_api_key(
     assert captured["settings"].use_dedicated_api_key is False
     assert captured["settings"].cli_path == str(cli_path)
     assert captured["closed"] is True
+
+
+def test_cloud_refresh_uses_unsaved_form_and_never_writes_draft(tmp_path, monkeypatch):
+    """新建时无需先保存，编辑时只允许原端点使用已保存密钥。"""
+
+    storage = tmp_path / "settings.json"
+    native = NativeService.__new__(NativeService)
+    native.settings = SettingsService(SettingsRepository(storage), MemorySecretStore(), environment={})
+    get = Mock()
+    get.return_value.status_code = 200
+    get.return_value.json.return_value = {
+        "data": [{"id": "deepseek-flash"}, {"id": "deepseek-v4-pro"}]
+    }
+    monkeypatch.setattr("backend.ai.configuration_health.requests.get", get)
+    draft = {"provider": "deepseek", "base_url": "https://api.deepseek.com/", "api_key": "test-input"}
+    result = native.get_cloud_configuration_models({**draft, "model": "", "name": ""})
+    assert result["models"] == ["deepseek-flash", "deepseek-v4-pro"]
+    assert "test-input" not in repr(result)
+    assert get.call_args.args == ("https://api.deepseek.com/models",)
+    assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer test-input"
+    assert get.call_args.kwargs["allow_redirects"] is False
+    assert not storage.exists()
+    for suffix in ("?private=example", "#example", "?"):
+        invalid = {**draft, "base_url": draft["base_url"] + suffix}
+        for operation in (native.get_cloud_configuration_models, native.save_ai_configuration):
+            with pytest.raises(ValueError, match="HTTPS") as exc:
+                operation(invalid)
+            assert "example" not in str(exc.value)
+        assert not storage.exists()
+
+    item = native.save_ai_configuration(draft)["configurations"][0]
+    assert item["model"] == "deepseek-flash"
+    before = storage.read_bytes()
+    result = native.get_cloud_configuration_models({**item, "model": "deepseek-v4.1-flash"})
+    assert result["models"][0] == "deepseek-flash"
+    assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer test-input"
+    other = "https://other.example.test/v1"
+    for changes in (
+        {"base_url": other}, {"provider": "openai"}, {"clear_api_key": True},
+        {"base_url": "http://example.test", "api_key": "unused"},
+        {"base_url": other + "?private=1", "api_key": "unused"},
+        {"id": None}, {"id": "unknown"}, {"api_key": "••••••"},
+    ):
+        with pytest.raises(ValueError):
+            native.get_cloud_configuration_models({**item, **changes})
+    assert get.call_count == 2
+    native.get_cloud_configuration_models({**item, "api_key": "new-input", "base_url": other})
+    assert get.call_args.args == (other + "/models",)
+    assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer new-input"
+    assert storage.read_bytes() == before
+    native.delete_ai_configuration(item["id"])
+    with pytest.raises(ValueError):
+        native.get_cloud_configuration_models(item)
+    assert get.call_count == 3

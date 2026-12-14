@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QTimer, Qt
@@ -220,54 +221,15 @@ class MainWindow(QMainWindow):
             side_layout.addWidget(button)
             self.stack.addWidget(page)
 
-        # 修改配置和回收站是生成页的内部路由，不占用侧栏入口。
-        self.config_page = ConfigPage(service, task_manager)
-        self.recycle_page = RecyclePage(task_manager)
-        self.deployment_recycle_page = DeploymentRecyclePage(deployment_service)
-        self.deployment_config_page = DeploymentConfigPage(deployment_service)
-        self.eim_connection_page = EIMConnectionPage(service)
-        self.eim_studio_page = EIMStudioPage(service)
-        self.eim_logs_page = EIMLogsPage(service)
-        self.eim_recycle_page = EIMRecyclePage(service)
-        self.stack.addWidget(self.config_page)
-        self.stack.addWidget(self.recycle_page)
-        self.stack.addWidget(self.deployment_recycle_page)
-        self.stack.addWidget(self.deployment_config_page)
-        self.stack.addWidget(self.eim_connection_page)
-        self.stack.addWidget(self.eim_studio_page)
-        self.stack.addWidget(self.eim_logs_page)
-        self.stack.addWidget(self.eim_recycle_page)
+        # 先连接导航入口，二级页面只在第一次访问时创建。
         self.home_page.modify_config_requested.connect(self.show_config)
         self.home_page.recycle_requested.connect(self.show_recycle)
-        self.config_page.back_requested.connect(self._leave_config)
-        self.recycle_page.back_requested.connect(self.show_home)
-        self.quick_deploy_page.recycle_requested.connect(
-            self.show_deployment_recycle
-        )
-        self.deployment_recycle_page.back_requested.connect(self.show_quick_deploy)
-        self.quick_deploy_page.modify_config_requested.connect(
-            self.show_deployment_config
-        )
-        self.deployment_config_page.back_requested.connect(self._leave_deployment_config)
-        self.deployment_config_page.configuration_saved.connect(
-            self.quick_deploy_page.apply_configuration_view
-        )
-        self.deployment_config_page.configuration_saved.connect(
-            lambda _view: self.refresh_configuration_status()
-        )
-        self.deployment_config_page.task_settings_saved.connect(
-            self.quick_deploy_page.apply_task_settings
-        )
+        self.quick_deploy_page.recycle_requested.connect(self.show_deployment_recycle)
+        self.quick_deploy_page.modify_config_requested.connect(self.show_deployment_config)
         self.eim_page.connection_requested.connect(self.show_eim_connection)
         self.eim_page.studio_requested.connect(self.show_eim_studio)
         self.eim_page.logs_requested.connect(self.show_eim_logs)
         self.eim_page.recycle_requested.connect(self.show_eim_recycle)
-        self.eim_connection_page.back_requested.connect(self.show_eim)
-        self.eim_studio_page.back_requested.connect(self.show_eim)
-        self.eim_studio_page.logs_requested.connect(self.show_eim_logs)
-        self.eim_studio_page.changed.connect(self.eim_page.refresh)
-        self.eim_logs_page.back_requested.connect(self.show_eim)
-        self.eim_recycle_page.back_requested.connect(self.show_eim)
 
         side_layout.addStretch()
         # 长日期迭代版本独占一行，配置按钮另起一行，避免挤压固定宽度侧栏。
@@ -295,8 +257,56 @@ class MainWindow(QMainWindow):
         # 页面先完成纯控件构建；正式启动由入口注入完整快照后才展示窗口。
         self.switch_page(0, refresh=False)
         translate_widget_tree(self)
-        self.config_page.retranslate()
         self._setup_system_tray(icon)
+
+    def _add_detail(self, page, go_back):
+        """只注册一次，首次进入时按当前语言展示，返回后保留草稿。"""
+        page.back_requested.connect(go_back)
+        self.stack.addWidget(page)
+        translate_widget_tree(page)
+        return page
+
+    @cached_property
+    def config_page(self) -> ConfigPage:
+        page = self._add_detail(ConfigPage(self.service, self.task_manager), self._leave_config)
+        page.retranslate()
+        return page
+
+    @cached_property
+    def recycle_page(self) -> RecyclePage:
+        return self._add_detail(RecyclePage(self.task_manager), self.show_home)
+
+    @cached_property
+    def deployment_recycle_page(self) -> DeploymentRecyclePage:
+        return self._add_detail(DeploymentRecyclePage(self.deployment_service), self.show_quick_deploy)
+
+    @cached_property
+    def deployment_config_page(self) -> DeploymentConfigPage:
+        page = self._add_detail(DeploymentConfigPage(self.deployment_service), self._leave_deployment_config)
+        page.configuration_saved.connect(self.quick_deploy_page.apply_configuration_view)
+        page.configuration_saved.connect(lambda _view: self.refresh_configuration_status())
+        page.task_settings_saved.connect(self.quick_deploy_page.apply_task_settings)
+        page.retranslate()
+        return page
+
+    @cached_property
+    def eim_studio_page(self) -> EIMStudioPage:
+        page = self._add_detail(EIMStudioPage(self.service), self.show_eim)
+        page.logs_requested.connect(self.show_eim_logs)
+        page.changed.connect(self.eim_page.refresh)
+        return page
+
+    @cached_property
+    def eim_connection_page(self) -> EIMConnectionPage:
+        return self._add_detail(EIMConnectionPage(self.service), self.show_eim)
+
+    @cached_property
+    def eim_logs_page(self) -> EIMLogsPage:
+        return self._add_detail(EIMLogsPage(self.service), self.show_eim)
+
+    @cached_property
+    def eim_recycle_page(self) -> EIMRecyclePage:
+        return self._add_detail(EIMRecyclePage(self.service), self.show_eim)
 
     def _system_tray_available(self) -> bool:
         """集中判断系统托盘能力，便于无桌面环境执行确定性测试。"""
@@ -773,22 +783,21 @@ class MainWindow(QMainWindow):
             self._guide_dialog.setWindowTitle(tr("配置向导"))
         self.home_page.task_table._last_tasks = None
         self.quick_deploy_page.task_table._last_tasks = None
-        self.deployment_recycle_page.table._last_tasks = None
-        self.recycle_page.table._last_tasks = None
+        # 切换语言不应顺带初始化用户还没打开的配置和回收站。
+        for name in ("recycle_page", "deployment_recycle_page"):
+            if page := vars(self).get(name):
+                page.table._last_tasks = None
+                page.refresh()
         self.home_page.refresh_tasks()
-        self.recycle_page.refresh()
         if self._eim_enabled:
             self.eim_page.refresh()
-            if self.stack.currentWidget() is self.eim_studio_page:
-                self.eim_studio_page.refresh()
-            elif self.stack.currentWidget() is self.eim_logs_page:
-                self.eim_logs_page.refresh()
-            elif self.stack.currentWidget() is self.eim_connection_page:
-                self.eim_connection_page.refresh()
-            elif self.stack.currentWidget() is self.eim_recycle_page:
-                self.eim_recycle_page.refresh()
+            current = self.stack.currentWidget()
+            if isinstance(current, (EIMStudioPage, EIMLogsPage, EIMConnectionPage, EIMRecyclePage)):
+                current.refresh()
         self.appearance_page._update_summary()
-        self.deployment_config_page.retranslate()
+        for name in ("config_page", "deployment_config_page"):
+            if page := vars(self).get(name):
+                page.retranslate()
         self._retranslate_system_tray()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API

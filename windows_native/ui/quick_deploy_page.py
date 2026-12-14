@@ -92,7 +92,6 @@ class QuickDeployPage(BasePage):
         self.task_poll_timer = QTimer(self)
         self.task_poll_timer.setInterval(750)
         self.task_poll_timer.timeout.connect(self.refresh_tasks)
-        self.task_poll_timer.start()
 
         # 主窗口先完成显示，Keyring 读取再进入后台线程，避免拖慢首屏；隔离自检不读取用户配置。
         if auto_refresh:
@@ -316,6 +315,10 @@ class QuickDeployPage(BasePage):
         if self._configuration_loading:
             return
         self._configuration_loading = True
+        # 自动刷新关闭时，等首次显式加载或快照注入后再轮询。
+        # 避免耗时较长的首屏构建期间，定时器提前在 UI 线程初始化 Jenkins。
+        if not self.task_poll_timer.isActive():
+            self.task_poll_timer.start()
 
         def success(view: dict[str, Any]) -> None:
             self._configuration_view = dict(view)
@@ -386,6 +389,7 @@ class QuickDeployPage(BasePage):
         """一次性应用启动页预热结果，主窗口出现后不再补读本地文件。"""
 
         self.apply_configuration_view(configuration)
+        self.task_poll_timer.start()
         self.apply_task_settings(task_settings)
         self._apply_project_snapshot(projects)
         self._apply_deployment_tasks(tasks)
