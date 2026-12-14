@@ -374,6 +374,43 @@ def test_source_field_semantics_translate_to_english(app: QApplication) -> None:
     set_language("zh_CN")
 
 
+@pytest.mark.parametrize(
+    ("language", "warning"),
+    [("zh_CN", "尚未绑定事件 ID"), ("zh_TW", "尚未綁定事件 ID"), ("en_US", "No event ID is bound")],
+)
+def test_import_binding_warning_and_export_action_fit_narrow_workbench(
+    app: QApplication, language: str, warning: str,
+) -> None:
+    set_language(language)
+    page = EIMStudioPage(_service())
+    try:
+        snapshot = _aitable_snapshot()
+        page._apply_snapshot(snapshot)
+        page.resize(516, 650)
+        page.show()
+        for _ in range(4):
+            app.processEvents()
+        assert page.workspace_splitter.orientation() == Qt.Orientation.Vertical
+        assert page.page_scroll.horizontalScrollBar().maximum() == 0
+        assert page.binding_warning.isVisible()
+        assert warning in page.binding_warning.text()
+        assert page.binding_warning.height() >= page.binding_warning.heightForWidth(page.binding_warning.width())
+        for widget in (page.export_button, page.destination_combo, page.destination_apply_button):
+            assert widget.geometry().right() < widget.parentWidget().width()
+        # 确认绑定后，专用字段只在绑定下拉框显示，不允许再次添加为普通业务映射。
+        snapshot["destination"]["stable_ids"]["event_key_field_id"] = "field-event"
+        page._apply_snapshot(snapshot)
+        page.resize(1140, 720)
+        app.processEvents()
+        assert page.workspace_splitter.orientation() == Qt.Orientation.Horizontal
+        assert not page.binding_warning.isVisible()
+        assert page.destination_combo.currentData() == "field-event"
+        assert page.target_combo.findData("field-event") == -1
+    finally:
+        page.close()
+        set_language("zh_CN")
+
+
 @pytest.mark.parametrize("language", ["zh_CN", "zh_TW", "en_US"])
 @pytest.mark.parametrize("width", [516, 900])
 def test_overview_actions_reflow_without_page_horizontal_overflow(app, language, width):

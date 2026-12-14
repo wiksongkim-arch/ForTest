@@ -5,12 +5,23 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
+import unicodedata
 import zipfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from backend.eim.models import EIMDSL, EIMTask, EventType, utc_now
+from backend.eim.models import (
+    DestinationType,
+    EIMDSL,
+    EIMDestination,
+    EIMTask,
+    EventType,
+    new_ulid,
+    utc_now,
+)
 from backend.eim.redaction import sanitize_payload
 from backend.eim.repository import EIMRepository
 
@@ -37,6 +48,86 @@ def _encode(value: Any) -> bytes:
 
 def _digest(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _text_fields(schema: dict[str, Any]) -> list[tuple[str, str]]:
+    """仅在目标实际返回的可写文本字段中匹配，兼容不同 DWS 字段拼写。"""
+
+    fields = []
+    for item in schema.get("writable_fields") or []:
+        if not isinstance(item, dict):
+            continue
+        field_id = str(item.get("fieldId") or item.get("field_id") or "").strip()
+        kind = str(item.get("type") or item.get("fieldType") or "").casefold()
+        if not field_id or kind not in {"text", "string", "1"}:
+            continue
+        name = str(item.get("fieldName") or item.get("field_name") or "")
+        # 帮助示例带空格，用户还可能使用全角字母、全角空格和不同大小写。
+        normalized = "".join(unicodedata.normalize("NFKC", name).casefold().split())
+        fields.append((field_id, normalized))
+    return fields
+
+
+def _field_digest(stable_ids: dict[str, str], field_id: str) -> str:
+    # 不同表的字段 ID 可能相同，稳定标识只能在同一个数据表内使用。
+    return _digest(_encode([stable_ids.get("base_id"), stable_ids.get("table_id"), field_id]))
+
+
+def _event_key_hint(destination: EIMDestination) -> dict[str, str] | None:
+    selected = destination.stable_ids.get("event_key_field_id")
+    if destination.destination_type is not DestinationType.DINGTALK_AITABLE or not selected:
+        return None
+    # 不携带可直接写入的目标标识、原始列名、URL 或完整结构。复制表后按列名摘要复核。
+    hint = {"field_sha256": _field_digest(destination.stable_ids, selected)}
+    for field_id, name in _text_fields(destination.schema_snapshot):
+        if field_id == selected and name:
+            hint["name_sha256"] = _digest(name.encode("utf-8"))
+            break
+    return hint
+
+
+def _matching_event_field(
+    schema: dict[str, Any],
+    *,
+    stable_ids: dict[str, str] | None = None,
+    hint: dict[str, str] | None = None,
+) -> str:
+    """保留本地明确绑定，其次比对同表字段和唯一同名字段。旧包只识别约定名称。"""
+
+    fields = _text_fields(schema)
+    stable_ids = stable_ids or {}
+    selected = stable_ids.get("event_key_field_id")
+    if selected:
+        matches = [key for key, _ in fields if key == selected]
+    elif hint is not None:
+        matches = [
+            key for key, _ in fields if _field_digest(stable_ids, key) == hint["field_sha256"]
+        ]
+        if not matches:
+            matches = [
+                key for key, name in fields
+                if name and _digest(name.encode("utf-8")) == hint.get("name_sha256")
+            ]
+    else:
+        aliases = {"_eim_event_id", "fortest事件id", "eim事件id", "eimeventid"}
+        matches = [key for key, name in fields if name in aliases]
+    # 同名、冲突或已删除时保持未绑定，让用户在工作台确认，不猜测业务字段。
+    return matches[0] if len(matches) == 1 else ""
+
+
+def _without_duplicate_event_key(
+    dsl: EIMDSL, selected: str, expected_rows: Iterable[dict[str, Any]],
+) -> EIMDSL:
+    """旧默认草稿把系统写入的事件键重复放进业务映射，迁移时同步调整样例期望。"""
+
+    if not selected or dsl.mappings.get(selected) != "event.id" or len(dsl.mappings) < 2:
+        return dsl
+    # 只修改待导入或导出的副本，不能更改来源工作台的草稿或样例。
+    updated = dsl.model_copy(deep=True)
+    del updated.mappings[selected]
+    for expected in expected_rows:
+        expected.pop(selected, None)
+    return updated
 
 
 def export_task(
@@ -70,6 +161,13 @@ def export_task(
         }
         for sample in repository.list_samples(task_id)
     ]
+    destination = repository.get_destination(task.destination_id)
+    if destination and (hint := _event_key_hint(destination)):
+        # 保持 v1 文件清单不变，旧版读取器可忽略这项可选提示。
+        manifest["event_key_hint"] = hint
+        dsl = _without_duplicate_event_key(
+            dsl, destination.stable_ids["event_key_field_id"], (s["expected"] for s in samples),
+        )
     payloads = {
         "manifest.json": _encode(manifest),
         "dsl.json": _encode(sanitize_payload(dsl.model_dump(mode="json"))),
@@ -119,7 +217,8 @@ def import_task(
     connection_id: str,
     source_id: str,
     source_name: str,
-    destination_id: str,
+    destination_id: str | None = None,
+    destination: EIMDestination | None = None,
 ) -> tuple[EIMTask, EIMDSL]:
     """校验整个包后创建全新停止草稿，并强制使用调用方重新绑定的对象。"""
 
@@ -155,6 +254,13 @@ def import_task(
     if manifest.get("format") != FORMAT_VERSION or not isinstance(manifest.get("task"), dict):
         raise ValueError("不支持的 EIM 导入包版本")
     template = manifest["task"]
+    hint = manifest.get("event_key_hint")
+    if hint is not None and (
+        not isinstance(hint, dict)
+        or set(hint) not in ({"field_sha256"}, {"field_sha256", "name_sha256"})
+        or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v) for v in hint.values())
+    ):
+        raise ValueError("EIM 导入包校验失败：manifest.json")
     dsl = EIMDSL.model_validate(_load_object(raw["dsl.json"], "DSL"))
     samples = _load_array(raw["samples.json"], "样例")
     validated_samples: list[tuple[dict[str, Any], dict[str, Any], str]] = []
@@ -169,16 +275,33 @@ def import_task(
             (input_value, expected, str(sample.get("source") or "imported")[:40])
         )
 
-    task = repository.create_task(
-        EIMTask(
-            name=str(template.get("name") or "导入的 EIM 任务"),
-            connection_id=connection_id,
-            source_id=source_id,
-            source_name=source_name,
-            destination_id=destination_id,
-            event_types=[EventType(item) for item in template.get("event_types", [])],
+    if destination is None and destination_id:
+        destination = repository.get_destination(destination_id)
+    if destination is None or destination.connection_id != connection_id:
+        raise ValueError("导入绑定的归档目标无效")
+    if destination.destination_type is DestinationType.DINGTALK_AITABLE:
+        # 旧目标可能由其他运行中的任务共用。导入及后续手动调整均使用独立副本。
+        destination = destination.model_copy(deep=True, update={"destination_id": new_ulid()})
+        selected = _matching_event_field(
+            destination.schema_snapshot, stable_ids=destination.stable_ids, hint=hint,
         )
+        destination.stable_ids.pop("event_key_field_id", None)
+        dsl = _without_duplicate_event_key(
+            dsl, selected, (expected for _, expected, _ in validated_samples),
+        )
+        if selected and selected not in dsl.mappings:
+            destination.stable_ids["event_key_field_id"] = selected
+
+    task = EIMTask(
+        name=str(template.get("name") or "导入的 EIM 任务"),
+        connection_id=connection_id,
+        source_id=source_id,
+        source_name=source_name,
+        destination_id=destination.destination_id,
+        event_types=[EventType(item) for item in template.get("event_types", [])],
     )
+    repository.save_destination(destination)
+    task = repository.create_task(task)
     try:
         for input_value, expected, source in validated_samples:
             repository.add_sample(task.task_id, input_value, expected, source=source)

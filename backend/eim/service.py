@@ -18,7 +18,7 @@ from backend.eim.builder.simulator import run_samples
 from backend.eim.connections.dingtalk import DingTalkConnector, SELF_LOOP_NOTICE
 from backend.eim.connections.dws_runtime import DWSRuntime
 from backend.eim.destinations.dingtalk import destination_adapter
-from backend.eim.import_export import export_task, import_task
+from backend.eim.import_export import _matching_event_field, _text_fields, export_task, import_task
 from backend.eim.models import (
     ConnectionState,
     DestinationType,
@@ -233,14 +233,9 @@ class EIMApplicationService:
             destination.stable_ids = {"sheet_id": selected}
         elif destination.destination_type is DestinationType.DINGTALK_AITABLE:
             selected = requested.get("event_key_field_id", "")
-            text_fields = {
-                str(item.get("fieldId") or item.get("field_id") or "")
-                for item in destination.schema_snapshot.get("writable_fields") or []
-                if isinstance(item, dict)
-                and str(item.get("type") or item.get("fieldType") or "").casefold()
-                in {"text", "string", "1"}
-            }
-            if not selected or selected not in text_fields:
+            if not selected or not _matching_event_field(
+                destination.schema_snapshot, stable_ids={"event_key_field_id": selected},
+            ):
                 raise ValueError("AI 表格事件 ID 必须绑定真实可写文本字段")
             if selected in self.builder.load_draft(task_id).mappings:
                 raise ValueError("EIM 事件 ID 必须使用未参与字段映射的专用文本字段")
@@ -376,26 +371,25 @@ class EIMApplicationService:
         connection = self.repository.get_connection(connection_id)
         if connection is None or connection.connection_state is not ConnectionState.CONNECTED:
             raise ValueError("导入绑定的钉钉连接无效或需要重新授权")
-        destination = self.repository.get_destination(destination_id) if destination_id else None
-        if destination is None and destination_url:
-            destination = self.repository.save_destination(
-                self._resolve_destination(connection, destination_url)
-            )
-        if destination is None or destination.connection_id != connection_id:
-            raise ValueError("导入绑定的归档目标无效")
         visible = {item["id"] for item in self.connector.list_groups(connection_id)}
         if source_id not in visible:
             raise ValueError("导入绑定的来源群不可见")
-        adapter = destination_adapter(self.runtime, connection, destination)
-        destination.schema_snapshot = adapter.inspect_schema()
-        self.repository.save_destination(destination)
+        destination = self.repository.get_destination(destination_id) if destination_id else None
+        if destination is None and destination_url:
+            # 链接解析已经读取了目标结构，等包校验后再决定绑定，避免覆盖自定义事件列。
+            destination = self._resolve_destination(connection, destination_url, auto_bind=False)
+        elif destination is not None and destination.connection_id == connection_id:
+            adapter = destination_adapter(self.runtime, connection, destination)
+            destination.schema_snapshot = adapter.inspect_schema()
+        else:
+            raise ValueError("导入绑定的归档目标无效")
         task, dsl = import_task(
             self.repository,
             Path(archive_path),
             connection_id=connection_id,
             source_id=source_id,
             source_name=source_name,
-            destination_id=destination.destination_id,
+            destination=destination,
         )
         self.builder.save_draft(task.task_id, dsl)
         return self.task_detail(task.task_id)
@@ -513,7 +507,7 @@ class EIMApplicationService:
         result["media"] = removed
         return result
 
-    def _resolve_destination(self, connection, url: str) -> EIMDestination:
+    def _resolve_destination(self, connection, url: str, *, auto_bind: bool = True) -> EIMDestination:
         errors: list[Exception] = []
         for destination_type in (
             DestinationType.DINGTALK_AITABLE,
@@ -534,8 +528,7 @@ class EIMApplicationService:
                         "table_id": str(resolved["table_id"]),
                     }
                     destination.schema_snapshot = adapter.inspect_schema()
-                    event_field = _matching_event_field(destination.schema_snapshot)
-                    if event_field:
+                    if auto_bind and (event_field := _matching_event_field(destination.schema_snapshot)):
                         destination.stable_ids["event_key_field_id"] = event_field
                 elif destination_type is DestinationType.DINGTALK_SHEET:
                     sheets = resolved.get("sheets") or []
@@ -594,14 +587,7 @@ class EIMApplicationService:
             event_field = destination.stable_ids.get("event_key_field_id")
             # 默认只把文本写入文本字段；只有附件字段可用时才映射受控媒体。
             first_text = next(
-                (
-                    str(item.get("fieldId") or item.get("field_id"))
-                    for item in fields
-                    if isinstance(item, dict)
-                    and str(item.get("fieldId") or item.get("field_id")) != event_field
-                    and str(item.get("type") or item.get("fieldType") or "").casefold()
-                    == "text"
-                ),
+                (key for key, _ in _text_fields(destination.schema_snapshot) if key != event_field),
                 None,
             )
             first_attachment = next(
@@ -615,7 +601,8 @@ class EIMApplicationService:
                 ),
                 None,
             )
-            mappings = {event_field: "event.id"} if event_field else {}
+            # AI 表格适配器在 upsert 时统一写入幂等键，业务映射不能再占用该列。
+            mappings = {}
             if first_text:
                 mappings[first_text] = "message.text"
             elif first_attachment:
@@ -648,17 +635,6 @@ def _sheet_id(value: Any) -> str:
         or value.get("id")
         or ""
     )
-
-
-def _matching_event_field(schema: dict[str, Any]) -> str:
-    candidates = {"_eim_event_id", "fortest事件id", "eim事件id"}
-    for item in schema.get("writable_fields") or []:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("fieldName") or item.get("field_name") or "").casefold()
-        if name in candidates and str(item.get("type") or "").casefold() in {"text", "string", "1"}:
-            return str(item.get("fieldId") or item.get("field_id") or "")
-    return ""
 
 
 def _csv_cell(value: Any) -> Any:

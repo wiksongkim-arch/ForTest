@@ -51,6 +51,13 @@ After a short disconnect, ForTest reads the update window allowed by the officia
 
 Connections, tasks, deduplication state, logs, and temporary media are stored under `%LOCALAPPDATA%\ForTest\UserData`. Logs are retained for 30 days by default. Media for completed deliveries follows the task policy, 24 hours by default; media with incomplete delivery is kept for at most 30 days. Configuration exports contain no connection credentials, and imported tasks must be rebound to a source group and destination while stopped.
 
+## Moving a task to another device
+
+1. Save the rules and apply the target binding before exporting the task as `.eim.zip`. Only import packages from trusted sources.
+2. Connect DingTalk on the new device, import the package, select the source group, and enter the destination URL. The new draft stays stopped.
+3. Review the target binding under Rules and Mapping. AI Table exports store fingerprints of the event ID binding. Import checks the original field on the same table first, then looks for a unique writable text field with a matching name. Older packages support names such as `EIM 事件 ID`, `EIM Event ID`, and `_eim_event_id`, ignoring case and whitespace.
+4. If a match is ambiguous, read-only, or already mapped to business data, refresh the target schema, select a dedicated text field, and click **Apply Target Binding**. ForTest writes the event ID automatically. When switching tables, review other field mappings and run the sample tests before building and starting the task.
+
 ## Troubleshooting
 
 - Disconnected or Authorization Expired: authorize again and refresh. ForTest does not reuse global DWS credentials.

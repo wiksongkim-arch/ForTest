@@ -877,7 +877,6 @@ class EIMStudioPage(BasePage):
         form.addRow(tr("状态"), self.summary_label)
         summary_content_layout.addLayout(form)
         summary_content_layout.addWidget(self.self_loop_label)
-        toolbar = QHBoxLayout()
         self.start_button = QPushButton(tr("启动"))
         self.stop_button = QPushButton(tr("停止"))
         self.logs_button = QPushButton(tr("完整日志"))
@@ -890,17 +889,15 @@ class EIMStudioPage(BasePage):
         self.copy_button.clicked.connect(self._copy)
         self.export_button.clicked.connect(self._export)
         self.delete_button.clicked.connect(self._delete)
-        for button in (
+        # 英文“导出配置”较长，小窗口下按按钮实际宽度换行。
+        summary_content_layout.addWidget(_ResponsiveGrid([
             self.start_button,
             self.stop_button,
             self.logs_button,
             self.copy_button,
             self.export_button,
             self.delete_button,
-        ):
-            toolbar.addWidget(button)
-        toolbar.addStretch()
-        summary_content_layout.addLayout(toolbar)
+        ], max_columns=6))
         summary_layout.addWidget(self.summary_content)
         self.content.addWidget(summary_frame)
 
@@ -935,6 +932,31 @@ class EIMStudioPage(BasePage):
             QSizePolicy.Policy.Preferred,
         )
         self.content.addWidget(self.workspace_splitter)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._reflow_workspace()
+
+    def _reflow_workspace(self) -> None:
+        # 留足 320px 构建面板、页面和卡片内边距；窄窗口下将构建助手移至规则区下方。
+        actions_width = sum(
+            button.sizeHint().width()
+            for button in (self.destination_refresh_button, self.destination_apply_button)
+        )
+        narrow = self.width() < 460 + max(240, actions_width)
+        orientation = Qt.Orientation.Vertical if narrow else Qt.Orientation.Horizontal
+        if self.workspace_splitter.orientation() == orientation:
+            return
+        if narrow:
+            self.builder_panel.setMinimumWidth(0)
+            self.builder_panel.setMaximumWidth(self.maximumWidth())
+        else:
+            self.builder_panel.setFixedWidth(320)
+        self.workspace_splitter.setOrientation(orientation)
+        self.workspace_splitter.setSizes(
+            [self.tabs.sizeHint().height(), self.builder_panel.sizeHint().height()]
+            if narrow else [720, 320]
+        )
 
     def _add_section_help(
         self,
@@ -975,6 +997,9 @@ class EIMStudioPage(BasePage):
         )
         self.destination_type_label = status_label("")
         self.destination_hint_label = status_label("")
+        self.binding_warning = status_label(tr("尚未绑定事件 ID。请选择专用文本字段，再点击“应用目标绑定”。"))
+        self.binding_warning.setObjectName("warningLabel")
+        self.binding_warning.hide()
         self.destination_combo = SmoothComboBox()
         self.destination_refresh_button = QPushButton(tr("刷新目标结构"))
         self.destination_apply_button = QPushButton(tr("应用目标绑定"))
@@ -982,6 +1007,7 @@ class EIMStudioPage(BasePage):
         self.destination_apply_button.clicked.connect(self._apply_destination_binding)
         destination_layout.addWidget(self.destination_type_label)
         destination_layout.addWidget(self.destination_hint_label)
+        destination_layout.addWidget(self.binding_warning)
         destination_layout.addWidget(self.destination_combo)
         # 两个目标操作保持同一行，避免纵向堆叠制造空白。
         destination_actions = QHBoxLayout()
@@ -1294,6 +1320,9 @@ class EIMStudioPage(BasePage):
         self.dsl_edit.setPlainText(_json(dsl))
 
     def _apply_destination(self, destination: dict[str, Any]) -> None:
+        # 切换语言后页面宽度可能不变，但按钮的实际宽度会改变。
+        self._reflow_workspace()
+        self.binding_warning.hide()
         destination_type = str(destination.get("destination_type") or "")
         destination_name = {
             "dingtalk_doc": "钉钉文档",
@@ -1354,6 +1383,8 @@ class EIMStudioPage(BasePage):
                     text=text_count,
                 )
             )
+            # 导入包无法唯一匹配时，在用户构建前就显示下一步操作。
+            self.binding_warning.setVisible(not current and text_count > 0)
         else:
             self.destination_combo.addItem(tr("普通文档无需额外绑定"), None)
             current = ""

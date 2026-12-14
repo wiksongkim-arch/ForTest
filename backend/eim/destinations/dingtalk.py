@@ -518,7 +518,11 @@ class DingTalkAITableAdapter(_BaseAdapter):
             item
             for item in fields
             if isinstance(item, dict)
-            and str(item.get("type") or "").casefold() not in _READ_ONLY_AITABLE_TYPES
+            # 类型为文本的列也可能被目标显式设为只读，不能作为事件键或业务映射。
+            and not (item.get("readOnly") or item.get("read_only") or item.get("isReadOnly"))
+            and item.get("writable") is not False
+            and str(item.get("type") or item.get("fieldType") or "").casefold()
+            not in _READ_ONLY_AITABLE_TYPES
         ]
         event_field = str(self.destination.stable_ids.get("event_key_field_id") or "")
         event_definition = next(
