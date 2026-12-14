@@ -1,0 +1,201 @@
+"""文档和表格共用的钉钉 Streamable HTTP 传输层。"""
+
+from __future__ import annotations
+
+import json
+import time
+from itertools import count
+from typing import Any
+
+import requests
+
+from backend.security.url_validation import MCPURLValidationError, normalize_https_mcp_url
+from services.dingtalk_config import is_dingtalk_gateway
+
+_VERSION = "2026-07-28"
+_LEGACY_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_CLIENT = {"name": "ForTest", "version": "1.0"}
+_MAX_STREAM_BYTES = 32 * 1024 * 1024
+
+
+class DingTalkMCPError(RuntimeError):
+    """面向上层的安全错误，禁止携带请求地址、密钥或服务端响应原文。"""
+
+
+class _RequiresHandshake(Exception):
+    """仅在无副作用的目录探测明确不兼容时发起旧协议握手。"""
+
+
+def _event_result(response: requests.Response, request_id: int, deadline: float) -> dict:
+    """跳过心跳和进度通知，取得匹配的响应即结束，避免等待长连接关闭。"""
+
+    data = []
+    total = 0
+    for line in response.iter_lines():
+        total += len(line) + 1
+        if total > _MAX_STREAM_BYTES or time.monotonic() > deadline:
+            raise DingTalkMCPError("MCP 响应超出限制")
+        if line.startswith(b"data:"):
+            data.append(line[5:].lstrip(b" "))
+        if not line and data:
+            event = b"\n".join(data).strip()
+            data.clear()
+            if event:
+                message = json.loads(event)
+                if isinstance(message, dict) and message.get("id") == request_id:
+                    return message
+    raise DingTalkMCPError("MCP 响应格式无效")
+
+
+class DingTalkMCPTransport:
+    """每个服务实例独立协商连接，旧的自建端点仍按无状态 JSON-RPC 调用。"""
+
+    def __init__(self, mcp_url: str):
+        try:
+            self.mcp_url = normalize_https_mcp_url(mcp_url)
+        except MCPURLValidationError:
+            raise DingTalkMCPError("MCP URL 无效或不安全") from None
+        self._request_deadline: float | None = None
+        self._ids = count(1)
+        self._modern = is_dingtalk_gateway(self.mcp_url)
+        self._probe = self._modern
+        self._parameters: dict[str, set[str]] = {}
+        self.headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+
+    def set_request_deadline(self, deadline: float | None) -> None:
+        self._request_deadline = None if deadline is None else float(deadline)
+
+    def _request_timeout(self) -> requests.adapters.TimeoutSauce:
+        remaining = 35.0 if self._request_deadline is None else self._request_deadline - time.monotonic()
+        if remaining <= 0:
+            raise DingTalkMCPError("MCP 请求截止时间已到")
+        return requests.adapters.TimeoutSauce(
+            total=remaining, connect=min(5.0, remaining * 0.25), read=min(30.0, remaining),
+        )
+
+    def _call_mcp(self, method: str, params: dict | None = None) -> dict:
+        headers = self.headers.copy()
+        payload = {"jsonrpc": "2.0", "method": method, "params": dict(params or {})}
+        notify = method == "notifications/initialized"
+        if not notify:
+            payload["id"] = next(self._ids)
+        if self._modern:
+            # 仅镜像协议与固定工具名称，不把文档、参数或密钥复制到请求头。
+            headers.update({"MCP-Protocol-Version": _VERSION, "Mcp-Method": method})
+            if method == "tools/call":
+                headers["Mcp-Name"] = payload["params"]["name"]
+            payload["params"]["_meta"] = {
+                "io.modelcontextprotocol/protocolVersion": _VERSION,
+                "io.modelcontextprotocol/clientInfo": _CLIENT,
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }
+        try:
+            timeout = self._request_timeout()
+            deadline = time.monotonic() + timeout.total
+            response = requests.post(
+                self.mcp_url, json=payload, headers=headers, timeout=timeout,
+                verify=True, allow_redirects=False, stream=True,
+            )
+            try:
+                if self._probe and method == "tools/list" and response.status_code == 400:
+                    try:
+                        error = response.json().get("error") or {}
+                    except (AttributeError, ValueError):
+                        error = {}
+                    if error.get("code") not in (-32020, -32021, -32022):
+                        raise _RequiresHandshake
+                    if error.get("code") == -32022 and any(
+                        v in error.get("data", {}).get("supported", []) for v in _LEGACY_VERSIONS
+                    ):
+                        raise _RequiresHandshake
+                response.raise_for_status()
+                if isinstance(response.status_code, int) and not 200 <= response.status_code < 300:
+                    raise DingTalkMCPError("MCP 服务返回错误")
+                if notify:
+                    return {}
+                mime = str(response.headers.get("Content-Type", "")).partition(";")[0]
+                body = (
+                    _event_result(response, payload["id"], deadline)
+                    if mime.strip().lower() == "text/event-stream" else response.json()
+                )
+                if method == "initialize" and (session := response.headers.get("MCP-Session-Id")):
+                    if not all("!" <= char <= "~" for char in session):
+                        raise DingTalkMCPError("MCP 响应格式无效")
+                    self.headers["MCP-Session-Id"] = session
+            finally:
+                response.close()
+        except (DingTalkMCPError, _RequiresHandshake):
+            raise
+        except Exception as exc:
+            raise DingTalkMCPError(f"MCP 请求失败（{type(exc).__name__}）") from None
+        if not isinstance(body, dict) or body.get("id", payload["id"]) != payload["id"]:
+            raise DingTalkMCPError("MCP 响应格式无效")
+        if "error" in body:
+            if self._probe and method == "tools/list" and isinstance(body["error"], dict):
+                if body["error"].get("code") in (-32600, -32602, -32002):
+                    raise _RequiresHandshake
+            raise DingTalkMCPError("MCP 服务返回错误")
+        result = body.get("result")
+        if not isinstance(result, dict):
+            raise DingTalkMCPError("MCP result 格式无效")
+        return result
+
+    def _initialize(self) -> None:
+        """兼容要求旧版会话的网关，后续请求沿用协商结果。"""
+
+        self._modern = False
+        result = self._call_mcp("initialize", {
+            "protocolVersion": _LEGACY_VERSIONS[0], "clientInfo": _CLIENT, "capabilities": {},
+        })
+        version = result.get("protocolVersion")
+        if version not in _LEGACY_VERSIONS:
+            raise DingTalkMCPError("MCP 服务返回错误")
+        self.headers["MCP-Protocol-Version"] = version
+        self._call_mcp("notifications/initialized")
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        """只读探测可用工具和参数；限制游标数量，避免异常目录无限翻页。"""
+
+        try:
+            page = self._call_mcp("tools/list")
+        except _RequiresHandshake:
+            self._initialize()
+            page = self._call_mcp("tools/list")
+        tools = []
+        cursors = set()
+        while True:
+            items = page.get("tools")
+            if not isinstance(items, list) or not all(isinstance(t, dict) for t in items):
+                raise DingTalkMCPError("MCP 响应格式无效")
+            tools.extend(items)
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+            if not isinstance(cursor, str) or cursor in cursors or len(cursors) >= 32:
+                raise DingTalkMCPError("MCP 响应格式无效")
+            cursors.add(cursor)
+            page = self._call_mcp("tools/list", {"cursor": cursor})
+        self._parameters = {
+            tool["name"]: set(tool["inputSchema"]["properties"])
+            for tool in tools if isinstance(tool.get("name"), str)
+            and isinstance(tool.get("inputSchema"), dict)
+            and isinstance(tool["inputSchema"].get("properties"), dict)
+        }
+        self._probe = False
+        return tools
+
+    def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if self._probe:
+            self.list_tools()
+        # 只允许只读目录协商重试，写入、复制和删除请求都不自动重放。
+        return self._call_mcp("tools/call", {"name": tool_name, "arguments": arguments})
+
+    def _tool_parameters(self, tool_name: str) -> set[str]:
+        """按实际工具声明选择可选字段，旧接口不附加未知参数。"""
+
+        if self._probe:
+            self.list_tools()
+        return self._parameters.get(tool_name, set())

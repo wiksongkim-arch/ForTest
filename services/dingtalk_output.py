@@ -139,8 +139,8 @@ class DingTalkOutputWriter:
         try:
             self.lock_dir.mkdir(parents=True, exist_ok=True)
             with FileLock(str(lock_path)):
-                before_nodes = self.document_service.list_nodes(
-                    output_folder_id
+                before_nodes = self._list_nodes_with_deadline(
+                    output_folder_id, time.monotonic() + max(self.poll_timeout_seconds, 0.001),
                 )
                 before_ids = self._node_ids(before_nodes)
                 copy_result = self.document_service.copy_document(
@@ -148,23 +148,14 @@ class DingTalkOutputWriter:
                     output_folder_id,
                 )
                 returned_id = self._copy_node_id(copy_result)
-                if returned_id:
-                    if returned_id in before_ids:
-                        raise DingTalkOutputError(
-                            None,
-                            None,
-                            "模板复制返回了创建前已存在的节点",
-                        )
-                    node_id = self._poll_for_copy(
-                        output_folder_id,
-                        before_ids,
-                        expected_id=returned_id,
-                    )
-                else:
-                    node_id = self._poll_for_copy(
-                        output_folder_id,
-                        before_ids,
-                    )
+                if returned_id == template_node_id or returned_id in before_ids:
+                    raise DingTalkOutputError(None, None, "模板复制返回了创建前已存在的节点")
+                node_id = self._poll_for_copy(
+                    output_folder_id,
+                    before_ids,
+                    expected_id=returned_id,
+                    paginated=getattr(before_nodes, "paginated", False),
+                )
 
                 doc_url = self._document_url(node_id)
                 self.document_service.rename_document(node_id, safe_title)
@@ -338,7 +329,10 @@ class DingTalkOutputWriter:
         folder_id: str,
         before_ids: set[str],
         expected_id: str | None = None,
+        *,
+        paginated: bool = False,
     ) -> str:
+        template_id = extract_node_id(self.document_template_url)
         deadline = time.monotonic() + max(
             self.poll_timeout_seconds,
             0.001,
@@ -347,29 +341,51 @@ class DingTalkOutputWriter:
             nodes = self._list_nodes_with_deadline(folder_id, deadline)
             visible_ids = self._node_ids(nodes)
             candidates = {
-                node_id
+                node_id: node
                 for node in nodes
                 if self._is_axls(node)
                 for node_id in [self._node_id(node)]
-                if node_id and node_id not in before_ids
+                if node_id and node_id not in before_ids and node_id != template_id
             }
+            candidate_id = None
             if expected_id is not None:
                 if expected_id in candidates:
-                    return expected_id
-                if expected_id in visible_ids:
+                    candidate_id = expected_id
+                elif expected_id in visible_ids:
                     raise DingTalkOutputError(
                         None,
                         None,
                         "模板复制返回节点不是新表格",
                     )
             elif len(candidates) == 1:
-                return next(iter(candidates))
-            if expected_id is None and len(candidates) > 1:
+                # 无复制 ID 时，目录必须是原集合的超集，不能把换页、移动当成新增。
+                if not before_ids <= visible_ids:
+                    raise DingTalkOutputError(None, None, "复制前后目录不一致，已停止写入")
+                candidate_id = next(iter(candidates))
+            elif len(candidates) > 1:
                 raise DingTalkOutputError(
                     None,
                     None,
                     "模板复制产生多个新表格节点，拒绝猜测",
                 )
+            if candidate_id:
+                item = candidates[candidate_id]
+                source = item.get("sourceNodeId")
+                if (
+                    item.get("linkSourceInfo") is not None
+                    or (source and source != template_id)
+                    or (item.get("parentId") and item["parentId"] != folder_id)
+                ):
+                    raise DingTalkOutputError(None, None, "无法确认模板副本来源，已停止写入")
+                if expected_id is None and not source:
+                    # 异步复制可能不返回 ID。跨页或有名称时再核对模板名，
+                    # 仅对旧版单页且没有名称字段的结果保留唯一差异兼容。
+                    if paginated or getattr(nodes, "paginated", False) or item.get("name"):
+                        name = item.get("name")
+                        info = self.document_service.get_document_info(template_id)
+                        if not isinstance(name, str) or not name.strip() or name != info.get("name"):
+                            raise DingTalkOutputError(None, None, "无法确认模板副本名称，已停止写入")
+                return candidate_id
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DingTalkOutputError(
@@ -553,32 +569,33 @@ class DingTalkOutputWriter:
 
     @staticmethod
     def _node_id(node: Mapping[str, Any]) -> str | None:
-        for key in ("nodeId", "id", "dentryUuid"):
+        for key in ("nodeId", "dentryUuid", "id"):
             value = node.get(key)
             if isinstance(value, str) and value:
-                return value
+                return extract_node_id(value)
         return None
 
     @classmethod
     def _node_ids(cls, nodes: object) -> set[str]:
         if not isinstance(nodes, list):
             raise RuntimeError("输出目录节点列表无效")
-        return {
-            node_id
-            for node in nodes
-            if isinstance(node, Mapping)
-            for node_id in [cls._node_id(node)]
-            if node_id
-        }
+        ids = set()
+        for node in nodes:
+            node_id = cls._node_id(node) if isinstance(node, Mapping) else None
+            if not node_id or node_id in ids:
+                raise RuntimeError("输出目录节点标识无效或重复")
+            ids.add(node_id)
+        return ids
 
     @classmethod
     def _copy_node_id(cls, result: object) -> str | None:
-        if not isinstance(result, Mapping):
+        if (not isinstance(result, Mapping) or result.get("success") is False
+                or result.get("ok") is False or result.get("isError") is True):
             raise RuntimeError("模板复制结果无效")
-        node_id = cls._node_id(result)
-        if node_id is None:
-            return None
-        return extract_node_id(node_id)
+        for key in ("newNodeId", "copiedNodeId", "targetNodeId"):
+            if result.get(key):
+                return extract_node_id(result[key])
+        return cls._node_id(result)
 
     @staticmethod
     def _is_axls(node: Mapping[str, Any]) -> bool:

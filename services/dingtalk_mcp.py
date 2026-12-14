@@ -3,19 +3,10 @@
 文档：https://alidocs.dingtalk.com
 """
 import json
-import time
 from typing import Dict, Any, List
-import requests
 
 from backend.security.redaction import redact_text
-from backend.security.url_validation import (
-    MCPURLValidationError,
-    normalize_https_mcp_url,
-)
-
-
-class DingTalkMCPError(RuntimeError):
-    """A credential-safe DingTalk MCP transport or response failure."""
+from services.dingtalk_transport import DingTalkMCPError, DingTalkMCPTransport
 
 
 def extract_node_id(value: str) -> str:
@@ -77,107 +68,8 @@ def require_success_result(tool_name: str, result: object) -> dict[str, Any]:
     return payload
 
 
-class DingTalkMCPService:
-    """钉钉 MCP 服务类 - HTTP API 模式"""
-
-    def __init__(self, mcp_url: str):
-        try:
-            self.mcp_url = normalize_https_mcp_url(mcp_url)
-        except MCPURLValidationError:
-            raise DingTalkMCPError("MCP URL 无效或不安全") from None
-        self._request_deadline: float | None = None
-        self.headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json"
-        }
-
-    def set_request_deadline(self, deadline: float | None) -> None:
-        self._request_deadline = (
-            None if deadline is None else float(deadline)
-        )
-
-    def _request_timeout(self) -> requests.adapters.TimeoutSauce:
-        if self._request_deadline is None:
-            return requests.adapters.TimeoutSauce(
-                total=35.0,
-                connect=5.0,
-                read=30.0,
-            )
-        remaining = self._request_deadline - time.monotonic()
-        if remaining <= 0:
-            raise DingTalkMCPError("MCP 请求截止时间已到")
-        connect = min(5.0, remaining * 0.25)
-        read = min(30.0, remaining)
-        return requests.adapters.TimeoutSauce(
-            total=remaining,
-            connect=connect,
-            read=read,
-        )
-
-    def _call_mcp(self, method: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
-        """
-        调用 MCP 方法
-
-        Args:
-            method: 方法名（如 tools/list, tools/call）
-            params: 参数字典
-
-        Returns:
-            响应结果
-        """
-        payload = {
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params or {},
-            "id": 1
-        }
-
-        # Keep the default Requests/system proxy policy; TLS stays verified.
-        try:
-            response = requests.post(
-                self.mcp_url,
-                json=payload,
-                headers=self.headers,
-                timeout=self._request_timeout(),
-                verify=True,
-                allow_redirects=False,
-            )
-            response.raise_for_status()
-            body = response.json()
-        except Exception as exc:
-            raise DingTalkMCPError(
-                f"MCP 请求失败（{type(exc).__name__}）"
-            ) from None
-        if not isinstance(body, dict):
-            raise DingTalkMCPError("MCP 响应格式无效")
-        if "error" in body:
-            raise DingTalkMCPError("MCP 服务返回错误")
-        result = body.get("result", {})
-        if not isinstance(result, dict):
-            raise DingTalkMCPError("MCP result 格式无效")
-        return result
-
-    def list_tools(self) -> List[Dict[str, Any]]:
-        """列出所有可用工具"""
-        result = self._call_mcp("tools/list")
-        return result.get("tools", [])
-
-    def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        调用指定工具
-
-        Args:
-            tool_name: 工具名称
-            arguments: 参数字典
-
-        Returns:
-            工具执行结果
-        """
-        result = self._call_mcp("tools/call", {
-            "name": tool_name,
-            "arguments": arguments
-        })
-        return result
+class DingTalkMCPClient(DingTalkMCPTransport):
+    """复用工具结果拆包与错误保护，避免两个服务的校验逻辑产生偏差。"""
 
     def _require_dict(
         self,
@@ -213,17 +105,60 @@ class DingTalkMCPService:
                 f"{tool_name} 调用失败（{type(exc).__name__}）"
             ) from None
 
+
+class _DirectorySnapshot(list):
+    """保留列表接口，同时标记目录是否跨页，以便异步复制做更严格的归属核验。"""
+
+    def __init__(self, nodes, *, paginated: bool):
+        super().__init__(nodes)
+        self.paginated = paginated
+
+
+class DingTalkMCPService(DingTalkMCPClient):
+    """钉钉文档 MCP 服务。"""
+
     def get_document_info(self, node_id: str) -> dict[str, Any]:
         return self._require_dict("get_document_info", {"nodeId": node_id})
 
     def list_nodes(self, folder_id: str) -> list[dict[str, Any]]:
-        payload = self._require_dict("list_nodes", {"folderId": folder_id})
-        nodes = payload.get("nodes", payload.get("items", []))
-        if not isinstance(nodes, list) or any(
-            not isinstance(item, dict) for item in nodes
-        ):
-            raise DingTalkMCPError("list_nodes 未返回有效节点列表")
-        return list(nodes)
+        """按游标读完目录。分页异常时不返回部分结果，避免把旧文件误判为新副本。"""
+
+        arguments = {"folderId": folder_id}
+        nodes = []
+        seen_ids = set()
+        cursors = set()
+        total = None
+        for _ in range(256):
+            page = self._require_dict("list_nodes", arguments)
+            items = page.get("nodes", page.get("items"))
+            if page.get("success") is False or page.get("ok") is False or not isinstance(items, list):
+                raise DingTalkMCPError("list_nodes 未返回有效节点列表")
+            if page.get("totalCount") is not None:
+                count = page["totalCount"]
+                if type(count) is not int or count < 0 or (total is not None and count != total):
+                    raise DingTalkMCPError("list_nodes 目录分页不一致")
+                total = count
+            for item in items:
+                if not isinstance(item, dict):
+                    raise DingTalkMCPError("list_nodes 未返回有效节点列表")
+                raw = item.get("nodeId") or item.get("dentryUuid") or item.get("id")
+                if not isinstance(raw, str):
+                    raise DingTalkMCPError("list_nodes 缺少节点标识")
+                node_id = extract_node_id(raw)
+                if node_id in seen_ids:
+                    raise DingTalkMCPError("list_nodes 目录分页不一致")
+                seen_ids.add(node_id)
+                nodes.append({**item, "nodeId": node_id})
+            cursor = page.get("nextPageToken")
+            if cursor is None or cursor == "":
+                if page.get("hasMore") or (total is not None and total != len(nodes)):
+                    raise DingTalkMCPError("list_nodes 目录分页不完整")
+                return _DirectorySnapshot(nodes, paginated=bool(cursors))
+            if not isinstance(cursor, str) or not cursor.strip() or cursor in cursors:
+                raise DingTalkMCPError("list_nodes 分页游标无效")
+            cursors.add(cursor)
+            arguments = {"folderId": folder_id, "pageToken": cursor}
+        raise DingTalkMCPError("list_nodes 目录分页超出限制")
 
     def copy_document(
         self,
