@@ -2,9 +2,9 @@ name: Windows tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, fast]
   pull_request:
-    branches: [main]
+    branches: [main, fast]
   workflow_dispatch:
 
 permissions:

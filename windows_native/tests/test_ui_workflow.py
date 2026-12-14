@@ -741,9 +741,13 @@ def test_preloaded_window_consumes_snapshot_without_restarting_local_services(
     applied: list[str] = []
     window.home_page.apply_document = lambda _value: applied.append("document")
     window.settings_page.ai_panel.apply_view = lambda _view: applied.append("ai")
-    window.quick_deploy_page.apply_startup_snapshot = (
-        lambda **_values: applied.append("deployment")
-    )
+    apply_deployment = window.quick_deploy_page.apply_startup_snapshot
+
+    def observe_deployment(**values):
+        applied.append("deployment")
+        apply_deployment(**values)
+
+    window.quick_deploy_page.apply_startup_snapshot = observe_deployment
     snapshot = SimpleNamespace(
         document={},
         ai_configurations={},
@@ -754,7 +758,10 @@ def test_preloaded_window_consumes_snapshot_without_restarting_local_services(
         deployment_tasks=[],
     )
 
+    # 还没有快照时不能通过轮询提前读取部署服务。
+    assert not window.quick_deploy_page.task_poll_timer.isActive()
     window.apply_startup_snapshot(snapshot)
+    assert window.quick_deploy_page.task_poll_timer.isActive()
     window.start_background_services()
 
     assert applied == ["document", "ai", "deployment"]
@@ -802,7 +809,7 @@ def test_default_eim_entry_and_full_version_fit_sidebar(app: QApplication, monke
         window.switch_page(2, refresh=False)
         assert window.stack.currentWidget() is window.eim_page
         label = window.findChild(QLabel, "versionLabel")
-        assert label.text() == "ForTest v0.2.18.261204003"
+        assert label.text() == "ForTest v0.2.19.261214001"
         assert label.wordWrap()
         # 完整版本文字必须在固定宽度侧栏内可见，不能与配置按钮互相挤压。
         bounds = label.fontMetrics().boundingRect(
@@ -831,7 +838,14 @@ def test_sidebar_and_internal_routes(workflow, app: QApplication):
     assert window.deployment_recycle_page not in window.nav_pages
     assert window.deployment_config_page not in window.nav_pages
     assert window.eim_connection_page not in window.nav_pages
-    assert window.eim_studio_page not in window.nav_pages
+    # 首页无需创建 EIM 详情；每次回到工作台都复用原页面，避免丢失未提交内容。
+    assert "eim_studio_page" not in vars(window)
+    initial_count = window.stack.count()
+    studio = window.eim_studio_page
+    assert window.eim_studio_page is studio
+    assert window.stack.count() == initial_count + 1
+    assert window.stack.indexOf(studio) >= 0
+    assert studio not in window.nav_pages
     assert window.eim_logs_page not in window.nav_pages
     assert window.eim_recycle_page not in window.nav_pages
     assert manager.started == 1
@@ -1560,7 +1574,7 @@ def test_window_branding_is_compact_and_language_switches_immediately(workflow):
     window, _service, _manager, _theme = workflow
     assert window.windowTitle() == "ForTest"
     assert not window.findChildren(QLabel, "brandIcon")
-    assert any(label.text() == "ForTest v0.2.18.261204003" for label in window.findChildren(QLabel))
+    assert any(label.text() == "ForTest v0.2.19.261214001" for label in window.findChildren(QLabel))
 
     window.change_language("en_US")
     assert [window.nav_group.button(index).text() for index in range(4)] == [
@@ -2324,6 +2338,116 @@ def test_panel_switches_cli_then_refreshes_models_from_same_version(workflow):
     assert dialog.model.findData("gpt-5.6-sol") >= 0
     assert all(control.isEnabled() for control in locked_controls)
     dialog.close()
+    panel.close()
+
+
+@pytest.mark.parametrize(
+    "language,missing,ready",
+    [
+        ("zh_CN", "当前 ID 不在目录中", "已刷新 2 个模型"),
+        ("zh_TW", "目前的 ID 不在目錄中", "已重新整理 2 個模型"),
+        ("en_US", "This ID is not listed", "Refreshed 2 models"),
+    ],
+)
+def test_cloud_refresh_preserves_manual_input_and_old_ids_are_not_choices(
+    app, monkeypatch, language, missing, ready,
+):
+    """当前目录只是选择来源，不自动覆盖用户正在编辑的模型。"""
+
+    monkeypatch.setattr("windows_native.i18n._CURRENT_LANGUAGE", language)
+    service = FakeService()
+    host = DeferredAsyncHost()
+    panel = AIConfigurationsPanel(service, host)
+    dialog = AIConfigurationDialog(provider_specs_view(), {})
+    dialog.provider.setCurrentIndex(dialog.provider.findData("deepseek"))
+    dialog.resize(580, 440)
+    dialog.show()
+    dialog.model_refresh_requested.connect(lambda: panel._refresh_editor_models(dialog))
+    dialog.api_key.setText("input")
+    selected = []
+
+    def get_models(values):
+        selected.append(values)
+        return {"models": ["deepseek-flash", "deepseek-v4-pro"]}
+
+    service.get_cloud_configuration_models = get_models
+    assert dialog.model_refresh.isVisible()
+    assert dialog.payload()["model"] == "deepseek-flash"
+    dialog.model_refresh.click()
+    assert not dialog.model_refresh.isEnabled()
+    dialog.model.setEditText("deepseek-v4.1-flash")
+    host.complete_next()
+    app.processEvents()
+    assert selected[0]["api_key"] == "input"
+    assert selected[0]["model"] == "deepseek-flash"
+    assert dialog.model_refresh.isEnabled()
+    assert dialog.model.count() == 2
+    assert dialog.payload()["model"] == "deepseek-v4.1-flash"
+    assert missing in dialog.form_status.text()
+    dialog.model.setCurrentIndex(dialog.model.findData("deepseek-v4-pro"))
+    assert dialog.payload()["model"] == "deepseek-v4-pro"
+    assert dialog.form_status.text() == ready
+    assert not dialog.reasoning.isHidden()
+    dialog.close()
+    panel.close()
+
+
+def test_cloud_editor_rejects_credential_urls_and_key_rebinding_before_accept(app):
+    """保存前保留原弹窗和输入，允许修正地址或明确填写新密钥。"""
+
+    dialog = AIConfigurationDialog(provider_specs_view(), {}, {
+        "id": "saved", "name": "Demo", "provider": "deepseek", "model": "deepseek-flash",
+        "base_url": "https://api.deepseek.com", "secret_status": {"configured": True},
+    })
+    dialog.show()
+    for url in ("https://example.test/v1?key=test", "https://example.test/v1#test"):
+        dialog.base_url.setText(url)
+        dialog._validate_and_accept()
+        assert dialog.isVisible() and "HTTPS" in dialog.form_status.text()
+    dialog.base_url.setText("https://example.test/v1")
+    dialog._validate_and_accept()
+    assert dialog.isVisible() and "API Key" in dialog.form_status.text()
+    dialog.api_key.setText("new-input")
+    dialog._validate_and_accept()
+    assert dialog.result() == AIConfigurationDialog.Accepted
+
+
+def test_cloud_refresh_ignores_stale_results_and_preserves_selection_on_error(app):
+    """模拟请求在切换账号、端点或厂商后以及关闭窗口后才返回。"""
+
+    service = FakeService()
+    host = DeferredAsyncHost()
+    panel = AIConfigurationsPanel(service, host)
+    dialog = AIConfigurationDialog(provider_specs_view(), {})
+    dialog.provider.setCurrentIndex(dialog.provider.findData("deepseek"))
+    dialog.show()
+    service.get_cloud_configuration_models = lambda _: {"models": ["old-entry"]}
+    for change in (
+        lambda: dialog.api_key.setText("changed"),
+        lambda: dialog.base_url.setText("https://example.test/v1"),
+        lambda: dialog.provider.setCurrentIndex(dialog.provider.findData("gemini")),
+    ):
+        panel._refresh_editor_models(dialog)
+        change()
+        host.complete_next()
+        assert dialog.model.findData("old-entry") < 0
+        assert dialog.model_refresh.isEnabled()
+    assert not dialog.api_key.text()
+    dialog.model.setEditText("custom-model")
+
+    def unavailable(_values):
+        raise ValueError("连接检测失败（HTTP 401）")
+
+    service.get_cloud_configuration_models = unavailable
+    panel._refresh_editor_models(dialog)
+    host.complete_next()
+    assert dialog.payload()["model"] == "custom-model"
+    assert "HTTP 401" in dialog.form_status.text()
+    service.get_cloud_configuration_models = lambda _: {"models": ["late-entry"]}
+    panel._refresh_editor_models(dialog)
+    dialog.reject()
+    host.complete_next()
+    assert dialog.model.findData("late-entry") < 0
     panel.close()
 
 

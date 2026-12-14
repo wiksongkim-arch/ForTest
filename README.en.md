@@ -12,12 +12,11 @@ ForTest is a Windows desktop tool developed with the assistance of Codex for sof
 
 The current release is a fully native Windows x64 desktop application. It does not depend on a browser interface and does not start Streamlit, FastAPI, or a local web service. It contains **Jenkins Quick Deploy**, **Test Case Generation**, and **EIM Monitoring**.
 
-## v0.2.18.261204003 Highlights
+## v0.2.19.261214001 Highlights
 
-- EIM Monitoring is enabled by default. Open connections, task workbenches, logs, and the recycle bin from the sidebar without setting an environment variable.
-- Fixed Windows access-denied errors during Codex CLI installation with bounded retries, incomplete-cache recovery, cross-process exclusion, and rollback on failure.
-- Product versions follow `base.yymmddxxx`, using the date in Asia/Shanghai and a three-digit daily iteration from `001` to `999`. This release is `0.2.18.261204003`.
-- Update checks understand both legacy three-part versions and dated iterations. The installer, Windows product version, and sidebar display use the new format.
+- Open the [DingTalk MCP Market](https://aihub.dingtalk.com/#/mcp-market/mcp) from test case settings. Get the Docs and Sheets connections separately, paste each HTTP URL or JSON configuration and run a read-only check. Keep these credentials private.
+- EIM checks imported event ID bindings against the destination schema. Legacy packages also support spaced field names such as “EIM 事件 ID”. If the match is ambiguous, bind a dedicated text field in the workbench.
+- Select a provider and enter your key in AI settings to refresh the models available to your account. Select and save a replacement to change an existing configuration. You can still enter a model ID manually.
 
 ## Core Capabilities
 
@@ -78,7 +77,7 @@ This roadmap describes the current direction of exploration and is not a commitm
 
 ### Installation and First Use
 
-1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest) and download `ForTest-Windows-x64-Setup-0.2.18.261204003.exe`.
+1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/latest) and download `ForTest-Windows-x64-Setup-0.2.19.261214001.exe`.
 2. When upgrading from `0.2.18` or earlier, download and run the new installer directly; those versions do not recognize dated iteration tags in their update checker.
 3. Compare the file against the SHA-256 value on the Release page, then run the installer. ForTest installs to the current user's directory by default and does not require administrator privileges.
 4. Start ForTest and complete the required setup shown on the home screen:
@@ -103,6 +102,10 @@ The generation page provides direct access to online output, local backups, the 
 
 ![ForTest test case generation task interface](png/2en.png)
 
+Open the document tab in test case settings to get connection instructions and check MCP.
+
+![Docs and Sheets MCP settings](png/mcpen.png)
+
 Each processing stage can use its own model, prompt version, and test case component template, allowing a team's methodology to become a reusable workflow.
 
 ![ForTest staged test case configuration interface](png/3en.png)
@@ -112,6 +115,8 @@ Each processing stage can use its own model, prompt version, and test case compo
 Manage model configurations, Codex CLI sources and versions, models, and reasoning parameters in one place, with individual connection checks.
 
 ![ForTest AI and Codex CLI settings interface](png/4en.png)
+
+![Refresh the provider model list](png/aien.png)
 
 ![ForTest Codex CLI version selection dialog](png/8en.png)
 

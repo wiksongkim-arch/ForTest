@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to publish
+        description: Existing annotated tag (v… or fast-v…)
         required: true
-        default: v0.2.18.261204003
+        default: v0.2.19.261214001
         type: string
 
 # 发布流程仅在发布步骤使用 GitHub 短期令牌，不保存长期凭据。
@@ -29,10 +29,21 @@ jobs:
       RELEASE_TAG: ${{ inputs.tag }}
 
     steps:
+      # 只接受产品标签，禁止把分支、提交表达式或任意字符串传给构建。
+      - name: Validate release channel
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^(fast-)?v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]{9}$') {
+            throw 'Expected an annotated release tag.'
+          }
+          $fast = $env:RELEASE_TAG.StartsWith('fast-')
+          $product = if ($fast) { 'ForTest-Fast' } else { 'ForTest' }
+          "PRODUCT=$product" >> $env:GITHUB_ENV
+
       - name: Check out the release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: refs/tags/${{ inputs.tag }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -54,7 +65,12 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content -LiteralPath windows_native/VERSION -Raw).Trim()
-          $expectedTag = "v$version"
+          $expectedTag = if ($env:PRODUCT -eq 'ForTest-Fast') { "fast-v$version" } else { "v$version" }
+          if ((git cat-file -t "refs/tags/$expectedTag") -ne 'tag') {
+            throw 'An annotated tag is required.'
+          }
+          $identity = python -c "from windows_native.product import PRODUCT_NAME, PRODUCT_VERSION; print(PRODUCT_NAME, PRODUCT_VERSION)"
+          if ($identity -cne "$env:PRODUCT $version") { throw 'Product identity mismatch.' }
           if ($env:RELEASE_TAG -ne $expectedTag) {
             throw "Release tag $env:RELEASE_TAG does not match VERSION $version."
           }
@@ -98,7 +114,7 @@ jobs:
             "/SP-",
             "/DIR=`"$installPath`""
           )
-          $setupProcess = Start-Process -FilePath $setupPath -ArgumentList $setupArguments -Wait -PassThru
+          $setupProcess = Start-Process -FilePath $setupPath -ArgumentList $setupArguments -WindowStyle Hidden -Wait -PassThru
           if ($setupProcess.ExitCode -ne 0) {
             throw "Failed to install Inno Setup 7."
           }
@@ -123,7 +139,7 @@ jobs:
       - name: Prepare release assets and notes
         shell: pwsh
         run: |
-          $installerName = "ForTest-Windows-x64-Setup-$env:RELEASE_VERSION.exe"
+          $installerName = "$env:PRODUCT-Windows-x64-Setup-$env:RELEASE_VERSION.exe"
           $installerPath = Join-Path $PWD "windows_native/dist/installer/$installerName"
           if (-not (Test-Path -LiteralPath $installerPath)) {
             throw "Installer was not created: $installerPath"
@@ -137,18 +153,22 @@ jobs:
             [System.Text.ASCIIEncoding]::new()
           )
 
+          $channelNote = if ($env:PRODUCT -eq 'ForTest-Fast') {
+            'ForTest-Fast installs separately with its own application data, credentials and updates. Configure your connections on first use.'
+          } else {
+            'This installer upgrades the standard ForTest edition.'
+          }
           $notes = @"
-          # ForTest v$env:RELEASE_VERSION
+          # $env:PRODUCT v$env:RELEASE_VERSION
 
           Source-available Windows x64 release of ForTest.
 
           ## Highlights
 
-          - EIM Monitoring is enabled by default, including sidebar navigation, connection settings, task workbenches, logs, recycle bin, and tray access.
-          - Fixed Windows access-denied errors when publishing downloaded Codex CLI packages, with bounded retries, safe cache replacement, installation locks, and rollback.
-          - Uses the full dated iteration product version: base.yymmddxxx, with the date in Asia/Shanghai and a three-digit daily iteration.
-          - Update checks support legacy and dated versions; Windows binary version fields use compatible numeric components while product text and asset names retain the full version.
-          - Adjusted the sidebar footer and EIM overview grids so the full version and localized actions remain readable in narrow windows.
+          - Connect DingTalk Docs and Sheets from the MCP Market with URL or JSON configuration and read-only checks.
+          - Restore EIM event ID bindings across devices, including legacy field names with spaces.
+          - Refresh cloud model choices with your provider credentials. Saved model selections stay under your control.
+          - $channelNote
 
           ## Assets
 
@@ -187,10 +207,15 @@ jobs:
             $env:INSTALLER_PATH,
             $env:CHECKSUM_PATH,
             "--verify-tag",
-            "--title", "ForTest $env:RELEASE_TAG",
-            "--notes-file", $env:RELEASE_NOTES_PATH,
-            "--latest"
+            "--title", "$env:PRODUCT v$env:RELEASE_VERSION",
+            "--notes-file", $env:RELEASE_NOTES_PATH
           )
+          # 独立版本不得改变常规版升级入口。
+          if ($env:PRODUCT -eq 'ForTest-Fast') {
+            $releaseArguments += '--latest=false'
+          } else {
+            $releaseArguments += '--latest'
+          }
           & gh @releaseArguments
           if ($LASTEXITCODE -ne 0) {
             throw "GitHub Release publication failed."

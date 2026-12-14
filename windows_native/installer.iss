@@ -1,10 +1,10 @@
-; ForTest 0.2.18.261204003 纯原生 Windows x64 安装器。
+; ForTest 0.2.19.261214001 纯原生 Windows x64 安装器。
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.18.261204003"
+  #define MyAppVersion "0.2.19.261214001"
 #endif
 #ifndef MyWindowsVersion
   ; Windows 数字资源每段限 16 位；完整日期迭代使用文本产品版本。
-  #define MyWindowsVersion "0.2.18.3"
+  #define MyWindowsVersion "0.2.19.1"
 #endif
 
 #define MyAppName "ForTest"
@@ -27,6 +27,8 @@ VersionInfoProductTextVersion={#MyAppVersion}
 DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 UsePreviousAppDir=no
+; 隔离验收使用独立安装路径，不注册卸载项或改写已有快捷方式。
+Uninstallable=not IsValidationInstall
 UsePreviousGroup=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -55,19 +57,19 @@ Source: "dist\ForTest\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 ; 覆盖升级必须先移除旧 PyInstaller 运行时，避免过期二进制和包元数据污染新版本。
 Type: filesandordirs; Name: "{app}\_internal"
 ; 使用原 AppId 覆盖升级，但程序迁移到 ForTest 目录；用户数据目录不在此路径内。
-Type: filesandordirs; Name: "{localappdata}\Programs\QAQ"
-Type: files; Name: "{autodesktop}\QAQ.lnk"
-Type: filesandordirs; Name: "{userprograms}\QAQ"
-Type: filesandordirs; Name: "{localappdata}\Programs\ForTester"
-Type: files; Name: "{autodesktop}\ForTester.lnk"
-Type: filesandordirs; Name: "{userprograms}\ForTester"
-Type: filesandordirs; Name: "{localappdata}\Programs\PRDtoCASE"
-Type: files; Name: "{autodesktop}\PRDtoCASE.lnk"
-Type: filesandordirs; Name: "{userprograms}\PRDtoCASE"
+Type: filesandordirs; Name: "{localappdata}\Programs\QAQ"; Check: not IsValidationInstall
+Type: files; Name: "{autodesktop}\QAQ.lnk"; Check: not IsValidationInstall
+Type: filesandordirs; Name: "{userprograms}\QAQ"; Check: not IsValidationInstall
+Type: filesandordirs; Name: "{localappdata}\Programs\ForTester"; Check: not IsValidationInstall
+Type: files; Name: "{autodesktop}\ForTester.lnk"; Check: not IsValidationInstall
+Type: filesandordirs; Name: "{userprograms}\ForTester"; Check: not IsValidationInstall
+Type: filesandordirs; Name: "{localappdata}\Programs\PRDtoCASE"; Check: not IsValidationInstall
+Type: files; Name: "{autodesktop}\PRDtoCASE.lnk"; Check: not IsValidationInstall
+Type: filesandordirs; Name: "{userprograms}\PRDtoCASE"; Check: not IsValidationInstall
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Check: not IsValidationInstall
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Check: not IsValidationInstall
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
@@ -78,6 +80,11 @@ Type: filesandordirs; Name: "{app}"
 [Code]
 var
   DeleteUserDataOnUninstall: Boolean;
+
+function IsValidationInstall(): Boolean;
+begin
+  Result := ExpandConstant('{param:ForTestValidation|0}') = '1';
+end;
 
 function InitializeSetup(): Boolean;
 begin
