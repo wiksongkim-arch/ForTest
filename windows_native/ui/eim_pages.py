@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from windows_native.i18n import tr, translate_widget_tree
+from windows_native.i18n import current_language, tr, translate_widget_tree
 from windows_native.ui.common import (
     BasePage,
     ManualSpinBox,
@@ -153,10 +153,36 @@ class _CurrentPageTabWidget(SmoothTabWidget):
         return self.sizeHint()
 
 
-def _table(headers: list[str]) -> QTableWidget:
+class _SnapshotTable(QTableWidget):
+    """只读表格只替换有变化的单元格，避免刷新时反复构造相同条目。"""
+
+    def apply_rows(self, rows: list[tuple]) -> list[int]:
+        previous = getattr(self, "_rows", [])
+        if previous == rows:
+            return []
+        changed = []
+        self.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            old = previous[row] if row < len(previous) else ()
+            if old == values:
+                continue
+            changed.append(row)
+            for column, value in enumerate(values):
+                if column >= len(old):
+                    self.setItem(row, column, _item(value))
+                elif old[column] != value:
+                    # 保留原有条目及选择状态，避免删除条目触发表头反复测量整列。
+                    item = self.item(row, column)
+                    item.setText(str(value if value is not None else ""))
+                    item.setToolTip(item.text())
+        self._rows = rows
+        return changed
+
+
+def _table(headers: list[str]) -> _SnapshotTable:
     """创建只读、整行选择且可横向滚动的统一表格。"""
 
-    value = QTableWidget(0, len(headers))
+    value = _SnapshotTable(0, len(headers))
     value.setHorizontalHeaderLabels([tr(item) for item in headers])
     value.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     value.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -184,7 +210,7 @@ def _fit_workbench_table(value: QTableWidget, minimum_height: int) -> None:
         value.setProperty("eimFittingRows", False)
 
 
-def _workbench_table(headers: list[str], minimum_height: int = 160) -> QTableWidget:
+def _workbench_table(headers: list[str], minimum_height: int = 160) -> _SnapshotTable:
     """创建无内部滚动、按剩余宽度换行的工作台表格。"""
 
     value = _table(headers)
@@ -443,6 +469,7 @@ class EIMPage(BasePage):
         super().__init__(tr("EIM 监听"), tr("把钉钉群事件可靠归档到文档、电子表格或 AI 表格。"))
         self.service = service
         self.snapshot: dict[str, Any] = {}
+        self._action_keys: list[tuple] = []
         self.connection_banner = status_label(tr("正在读取 EIM 连接状态…"))
         self.connection_banner.setObjectName("statusBanner")
         self.content.addWidget(self.connection_banner)
@@ -450,16 +477,14 @@ class EIMPage(BasePage):
         stats_frame, stats_layout = card(tr("任务概览"))
         stat_tiles: list[QWidget] = []
         self.stats: dict[str, QLabel] = {}
-        for index, (key, label) in enumerate(
-            (
-                ("running", "运行中"),
-                ("stopped", "已停止"),
-                ("degraded", "异常 / 降级"),
-                ("needs_authorization", "需要授权"),
-                ("received_today", "今日接收"),
-                ("archived_today", "今日归档"),
-                ("failed_today", "今日失败"),
-            )
+        for key, label in (
+            ("running", "运行中"),
+            ("stopped", "已停止"),
+            ("degraded", "异常 / 降级"),
+            ("needs_authorization", "需要授权"),
+            ("received_today", "今日接收"),
+            ("archived_today", "今日归档"),
+            ("failed_today", "今日失败"),
         ):
             tile = QFrame()
             tile.setObjectName("metricTile")
@@ -530,27 +555,38 @@ class EIMPage(BasePage):
         for key, label in self.stats.items():
             label.setText(str(snapshot.get(key, 0)))
         tasks = list(snapshot.get("tasks") or [])
-        self.task_table.setRowCount(len(tasks))
-        for row, task in enumerate(tasks):
-            task_id = str(task.get("task_id") or "")
-            self.task_table.setItem(row, 0, _item(task.get("display_id"), data=task_id))
-            self.task_table.setItem(row, 1, _item(task.get("name"), data=task_id))
-            self.task_table.setItem(row, 2, _item(f"{tr('钉钉')} · {task.get('source_name', '')}"))
+        rows = []
+        keys = []
+        for task in tasks:
             archived = int(task.get("archived_today") or 0)
             failed = int(task.get("failed_today") or 0)
-            self.task_table.setItem(row, 3, _item(f"{archived} / {tr('失败')} {failed}"))
             state = f"{_state(task.get('build_state'))} · {_state(task.get('observed_state'))}"
-            state_item = _item(state)
-            state_item.setToolTip(f"{state}\n{tr(SELF_LOOP_FALLBACK)}")
-            self.task_table.setItem(row, 4, state_item)
-            self.task_table.setItem(row, 5, _item(task.get("last_activity_at") or "—"))
+            rows.append((
+                task.get("display_id"), task.get("name"), f"{tr('钉钉')} · {task.get('source_name', '')}",
+                f"{archived} / {tr('失败')} {failed}", state, task.get("last_activity_at") or "—",
+            ))
+            # 统计和时间变化不影响按钮，任务换行、权限变化、切换语言才重新连接动作。
+            keys.append((
+                str(task.get("task_id") or ""), str(task.get("observed_state") or "") not in STOPPED_STATES,
+                bool(task.get("editable")), bool(task.get("active_version_id")), current_language(),
+            ))
+        changed = set(self.task_table.apply_rows(rows))
+        for row, key in enumerate(keys):
+            task_id, running, editable, version, _language = key
+            reuse = row < len(self._action_keys) and self._action_keys[row] == key
+            if row in changed or not reuse:
+                for col in (0, 1):
+                    self.task_table.item(row, col).setData(Qt.ItemDataRole.UserRole, task_id)
+                state_item = self.task_table.item(row, 4)
+                state_item.setToolTip(f"{state_item.text()}\n{tr(SELF_LOOP_FALLBACK)}")
+            if reuse:
+                continue
             actions = QWidget()
             row_layout = QHBoxLayout(actions)
             row_layout.setContentsMargins(0, 0, 0, 0)
             row_layout.setSpacing(6)
             edit = QPushButton(tr("工作台"))
             logs = QPushButton(tr("日志"))
-            running = str(task.get("observed_state") or "") not in STOPPED_STATES
             toggle = QPushButton(tr("停止") if running else tr("启动"))
             more = QPushButton(tr("更多"))
             menu = QMenu(more)
@@ -564,16 +600,21 @@ class EIMPage(BasePage):
             )
             copy.triggered.connect(lambda _checked=False, value=task_id: self._copy_task(value))
             delete.triggered.connect(lambda _checked=False, value=task_id: self._delete_task(value))
-            delete.setEnabled(bool(task.get("editable")))
-            copy.setEnabled(bool(task.get("editable")))
-            toggle.setEnabled(bool(task.get("active_version_id")) or running)
+            delete.setEnabled(editable)
+            copy.setEnabled(editable)
+            toggle.setEnabled(version or running)
             for button in (edit, logs, toggle, more):
                 button.setObjectName("compact")
                 row_layout.addWidget(button)
             # 英文按钮较长，操作容器至少保留布局建议宽度，避免单元格强制压缩文字。
             actions.setMinimumWidth(actions.minimumSizeHint().width())
             self.task_table.setCellWidget(row, 6, actions)
-        self.task_table.resizeRowsToContents()
+        if self._action_keys != keys:
+            self.task_table.resizeRowsToContents()
+        else:
+            for row in changed:
+                self.task_table.resizeRowToContents(row)
+        self._action_keys = keys
 
     def _open_row(self, row: int, _column: int) -> None:
         item = self.task_table.item(row, 0)
@@ -1416,13 +1457,14 @@ class EIMStudioPage(BasePage):
         )
 
     def _apply_samples(self, samples: list[dict[str, Any]]) -> None:
-        self.samples_table.setRowCount(len(samples))
-        for row, sample in enumerate(samples):
+        rows = []
+        for sample in samples:
             event = sample.get("input") or {}
-            self.samples_table.setItem(row, 0, _item(sample.get("source")))
-            self.samples_table.setItem(row, 1, _item(event.get("event_id")))
-            self.samples_table.setItem(row, 2, _item(event.get("message_kind") or event.get("event_type")))
-            self.samples_table.setItem(row, 3, _item(_json(sample.get("expected") or {})))
+            rows.append((
+                sample.get("source"), event.get("event_id"),
+                event.get("message_kind") or event.get("event_type"), _json(sample.get("expected") or {}),
+            ))
+        self.samples_table.apply_rows(rows)
         self.sample_result.setText(
             tr("已配置 {count} 个脱敏样例", count=len(samples))
             if samples
@@ -1431,27 +1473,21 @@ class EIMStudioPage(BasePage):
         _fit_workbench_table(self.samples_table, 160)
 
     def _apply_logs(self, logs: list[dict[str, Any]]) -> None:
-        self.recent_logs_table.setRowCount(len(logs))
-        for row, log in enumerate(logs):
-            for column, value in enumerate(
-                (log.get("timestamp"), _state(log.get("stage")), _state(log.get("result")), log.get("event_id"), log.get("preview"))
-            ):
-                self.recent_logs_table.setItem(row, column, _item(value))
+        self.recent_logs_table.apply_rows([
+            (log.get("timestamp"), _state(log.get("stage")), _state(log.get("result")),
+             log.get("event_id"), log.get("preview"))
+            for log in logs
+        ])
         _fit_workbench_table(self.recent_logs_table, 160)
 
     def _apply_versions(self, versions: list[dict[str, Any]]) -> None:
-        self.versions_table.setRowCount(len(versions))
-        for row, version in enumerate(versions):
-            for column, value in enumerate(
-                (
-                    version.get("version_id"),
-                    _state(version.get("status")),
-                    version.get("content_hash"),
-                    version.get("builder_configuration_id") or tr("确定性"),
-                    version.get("created_at"),
-                )
-            ):
-                self.versions_table.setItem(row, column, _item(value))
+        self.versions_table.apply_rows([
+            (
+                version.get("version_id"), _state(version.get("status")), version.get("content_hash"),
+                version.get("builder_configuration_id") or tr("确定性"), version.get("created_at"),
+            )
+            for version in versions
+        ])
         _fit_workbench_table(self.versions_table, 160)
 
     def _draft_from_structured(self) -> dict[str, Any]:
@@ -1939,6 +1975,8 @@ class EIMLogsPage(BasePage):
         super().__init__(tr("EIM 运行日志"), tr("正文只显示截断且脱敏的预览，导出同样不包含凭证。"))
         self.service = service
         self._requested_task_id = ""
+        self._logs: list[dict[str, Any]] = []
+        self._task_options: list[tuple] = []
         back = QPushButton(tr("← 返回"))
         back.clicked.connect(self.back_requested.emit)
         self.content.insertWidget(0, back, 0, Qt.AlignmentFlag.AlignLeft)
@@ -2034,30 +2072,37 @@ class EIMLogsPage(BasePage):
     def _apply(self, value: tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]) -> None:
         overview, logs, dead_letters = value
         selected = self._requested_task_id or self.task_combo.currentData()
+        options = [(tr("全部任务"), None)]
+        options.extend(
+            (str(task.get("name") or task.get("display_id")), str(task.get("task_id")))
+            for task in overview.get("tasks") or []
+        )
         self.task_combo.blockSignals(True)
-        self.task_combo.clear()
-        self.task_combo.addItem(tr("全部任务"), None)
-        for task in overview.get("tasks") or []:
-            self.task_combo.addItem(str(task.get("name") or task.get("display_id")), str(task.get("task_id")))
+        if self._task_options != options:
+            self.task_combo.clear()
+            for label, value in options:
+                self.task_combo.addItem(label, value)
+            self._task_options = options
         index = self.task_combo.findData(selected)
         if index >= 0:
             self.task_combo.setCurrentIndex(index)
         self.task_combo.blockSignals(False)
         self._requested_task_id = ""
-        self.logs_table.setRowCount(len(logs))
-        for row, log in enumerate(logs):
-            values = (
+        # 完整日志只保留一份。即使列表预览未变化，选中行仍显示本次快照的最新详情。
+        self._logs = logs
+        self.logs_table.apply_rows([
+            (
                 log.get("timestamp"), log.get("task_id"), _state(log.get("stage")), _state(log.get("result")),
                 log.get("event_id"), log.get("message_id"), log.get("external_ref"), log.get("preview"),
             )
-            for column, item_value in enumerate(values):
-                self.logs_table.setItem(row, column, _item(item_value, data=log if column == 0 else None))
-        self.dead_table.setRowCount(len(dead_letters))
+            for log in logs
+        ])
+        self._show_selected_detail()
+        self.dead_table.apply_rows([
+            (item.get("delivery_id"), item.get("task_id"), item.get("attempts"), item.get("last_error"))
+            for item in dead_letters
+        ])
         for row, delivery in enumerate(dead_letters):
-            self.dead_table.setItem(row, 0, _item(delivery.get("delivery_id")))
-            self.dead_table.setItem(row, 1, _item(delivery.get("task_id")))
-            self.dead_table.setItem(row, 2, _item(delivery.get("attempts")))
-            self.dead_table.setItem(row, 3, _item(delivery.get("last_error")))
             retry = QPushButton(tr("重试"))
             retry.clicked.connect(
                 lambda _checked=False, delivery_id=str(delivery.get("delivery_id") or ""): self._retry(delivery_id)
@@ -2066,11 +2111,12 @@ class EIMLogsPage(BasePage):
 
     def _show_selected_detail(self) -> None:
         rows = self.logs_table.selectionModel().selectedRows()
-        if not rows:
+        if not rows or rows[0].row() >= len(self._logs):
             self.detail_edit.clear()
             return
-        item = self.logs_table.item(rows[0].row(), 0)
-        self.detail_edit.setPlainText(_json(item.data(Qt.ItemDataRole.UserRole) if item else {}))
+        text = _json(self._logs[rows[0].row()])
+        if self.detail_edit.toPlainText() != text:
+            self.detail_edit.setPlainText(text)
 
     def _export(self, format_name: str) -> None:
         suffix = ".json" if format_name == "json" else ".csv"

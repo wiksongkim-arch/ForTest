@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import copy
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
+from weakref import ref
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -28,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from windows_native.ui.common import SmoothComboBox, open_target, status_label
-from windows_native.i18n import tr, translate_widget_tree
+from windows_native.i18n import current_language, tr, translate_widget_tree
 
 
 STATUS_TEXT = {
@@ -142,8 +143,16 @@ class StatusIndicator(QLabel):
         self.timer.setInterval(180)
         self.timer.timeout.connect(self._advance)
         self._render()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
+        # 不可见时无需持续刷新动画帧，尤其是隐藏的回收站页面。
         if self.state in {"queued", "starting", "pending", "running"}:
             self.timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self.timer.stop()
+        super().hideEvent(event)
 
     def _advance(self) -> None:
         self.frame = (self.frame + 1) % len(self._FRAMES)
@@ -353,41 +362,104 @@ class TaskDetailsDialog(QDialog):
         translate_widget_tree(self)
 
 
-class TaskLogsDialog(QDialog):
-    """持续读取持久化快照并显示执行日志。"""
+class LogDialog(QDialog):
+    """按窗口保存已展示的日志，追加时复用已格式化的历史行。"""
 
-    def __init__(self, manager, task_id: str, parent: QWidget | None = None):
+    def __init__(self, task_id, parent, *, title, heading, heading_role, placeholder, interval):
         super().__init__(parent)
-        self.manager = manager
         self.task_id = task_id
-        self.setWindowTitle(tr("执行日志 · {value}", value=task_id))
+        self.setWindowTitle(tr(title, value=task_id))
         self.setMinimumSize(760, 500)
         layout = QVBoxLayout(self)
-        self.heading = QLabel(task_id)
-        self.heading.setObjectName("cardTitle")
+        self.heading = QLabel(heading)
+        self.heading.setObjectName(heading_role)
         layout.addWidget(self.heading)
         self.status = status_label()
         layout.addWidget(self.status)
         self.logs = QPlainTextEdit()
         self.logs.setReadOnly(True)
-        self.logs.setPlaceholderText("任务开始后，执行日志会显示在这里。")
+        self.logs.setPlaceholderText(tr(placeholder))
         layout.addWidget(self.logs, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
-        buttons.button(QDialogButtonBox.Close).setText("关闭")
+        buttons.button(QDialogButtonBox.Close).setText(tr("关闭"))
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        translate_widget_tree(self)
+        self._language = current_language()
+        self._entries: list[tuple[str, str]] = []
+        self._history = ""
+        self._displayed = ""
         self.timer = QTimer(self)
-        self.timer.setInterval(700)
+        self.timer.setInterval(interval)
         self.timer.timeout.connect(self.refresh)
-        self._ellipsis_tick = 0
+        self.finished.connect(self.timer.stop)
         self.timer.start()
+
+    def _history_text(self, entries: list, *, localize: bool = False) -> str:
+        # 快照可能原地修改或截断，校验完整前缀后才能跳过旧行。缓存随对话框释放。
+        source = [
+            (str(entry.get("timestamp") or ""), str(entry.get("message") or ""))
+            for entry in entries if isinstance(entry, dict)
+        ]
+        offset = len(self._entries)
+        language = current_language()
+        if language != self._language or source[:offset] != self._entries:
+            self._history = ""
+            offset = 0
+        self._entries = source
+        self._language = language
+        if offset == len(source):
+            return self._history
+        lines = [self._history] if self._history else []
+        for timestamp, message in source[offset:]:
+            try:
+                stamp = datetime.fromisoformat(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                stamp = timestamp
+            if localize:
+                message = re.sub(r"^\[\d{2}:\d{2}:\d{2}\]\s*", "", message)
+                lines.append(f"[{stamp or '--'}] {localized_log_message(message)}")
+            elif message.strip():
+                lines.append(f"[{stamp}] {message.strip()}" if stamp else message.strip())
+        self._history = "\n".join(lines)
+        return self._history
+
+    def _display_logs(self, text: str, *, follow: bool = False) -> None:
+        if self._displayed == text:
+            return
+        scrollbar = self.logs.verticalScrollBar()
+        position = scrollbar.value()
+        follow = follow or position >= scrollbar.maximum() - 4
+        # 追加新记录和刷新“正在执行…”时，只替换末尾内容，避免重排整份日志。
+        prefix, _, tail = self._displayed.rpartition("\n")
+        if self._displayed and text.startswith(self._displayed + "\n"):
+            self.logs.appendPlainText(text[len(self._displayed) + 1:])
+        elif prefix and text.startswith(prefix + "\n") and not re.search(r"[\r\u2029]", tail):
+            cursor = QTextCursor(self.logs.document())
+            cursor.movePosition(QTextCursor.End)
+            cursor.movePosition(QTextCursor.StartOfBlock, QTextCursor.KeepAnchor)
+            cursor.insertText(text[len(prefix) + 1:])
+        else:
+            self.logs.setPlainText(text)
+        self._displayed = text
+        scrollbar.setValue(scrollbar.maximum() if follow else position)
+
+
+class TaskLogsDialog(LogDialog):
+    """持续读取持久化快照并显示执行日志。"""
+
+    def __init__(self, manager, task_id: str, parent: QWidget | None = None):
+        super().__init__(
+            task_id, parent, title="执行日志 · {value}", heading=task_id,
+            heading_role="cardTitle", placeholder="任务开始后，执行日志会显示在这里。", interval=700,
+        )
+        self.manager = manager
+        self._ellipsis_tick = 0
         self.refresh()
 
     def refresh(self) -> None:
         task = self.manager.get_task(self.task_id)
         if not task:
-            self.status.setText("任务记录不存在")
+            self.status.setText(tr("任务记录不存在"))
             self.timer.stop()
             return
         self.heading.setText(str(task.get("name") or self.task_id))
@@ -395,46 +467,56 @@ class TaskLogsDialog(QDialog):
         total = int(task.get("total_blocks") or 0)
         state = tr(STATUS_TEXT.get(str(task.get("status")), str(task.get("status") or "未知")))
         self.status.setText(f"{state} · {current}/{total}\n{formatted_elapsed(task)}")
-        lines: list[str] = []
         entries = task.get("log_entries") or []
         if entries:
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                timestamp = str(entry.get("timestamp") or "")
-                try:
-                    stamp = datetime.fromisoformat(timestamp).strftime("%Y-%m-%d %H:%M:%S")
-                except ValueError:
-                    stamp = timestamp or "--"
-                message = re.sub(
-                    r"^\[\d{2}:\d{2}:\d{2}\]\s*",
-                    "",
-                    str(entry.get("message") or ""),
-                )
-                lines.append(f"[{stamp}] {localized_log_message(message)}")
+            text = self._history_text(entries, localize=True)
         else:
-            lines = [localized_log_message(item) for item in task.get("logs") or []]
+            text = "\n".join(localized_log_message(item) for item in task.get("logs") or [])
+        error = str(task.get("error") or "").strip()
         if task.get("status") in _ACTIVE_UI_STATUSES:
             self._ellipsis_tick = (self._ellipsis_tick + 1) % 4
-            lines.append(tr("正在执行") + "." * (self._ellipsis_tick + 1))
-        error = str(task.get("error") or "").strip()
-        if task.get("status") in {"failed", "interrupted"} and error:
-            if not any(error in line for line in lines):
-                lines.append(f"[--] 失败：{error}")
-        text = "\n".join(lines)
-        if self.logs.toPlainText() != text:
-            self.logs.setPlainText(text)
-            self.logs.verticalScrollBar().setValue(self.logs.verticalScrollBar().maximum())
+            text += ("\n" if text else "") + tr("正在执行") + "." * (self._ellipsis_tick + 1)
+        elif task.get("status") in {"failed", "interrupted"} and error and error not in text:
+            text += ("\n" if text else "") + "[--] " + tr("失败：{error}", error=error)
+        self._display_logs(text, follow=True)
+
+
+class ProgressCell(QWidget):
+    """保留进度行里的按钮和动画；轮询只更新计数和耗时文字。"""
+
+    def __init__(self, state: str):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 3, 8, 3)
+        layout.setSpacing(1)
+        self.top = QHBoxLayout()
+        self.percent = QLabel()
+        self.count = QPushButton()
+        self.top.addWidget(StatusIndicator(state))
+        self.top.addWidget(self.percent)
+        self.top.addWidget(self.count)
+        layout.addLayout(self.top)
+        self.elapsed = QLabel()
+        self.elapsed.setObjectName("tableElapsed")
+        layout.addWidget(self.elapsed)
 
 
 class TaskTable(QWidget):
-    """主页与回收站共用的任务表格。"""
+    """生成和部署表格共用布局、增量更新及计时，子类负责各自的业务规则。"""
+
+    title = "任务名称"
+    accessible_name = "生成任务列表"
+    row_height = 68
+    empty_height = 180
+    progress_width = 0
+    active_states = _ACTIVE_UI_STATUSES
+    elapsed = staticmethod(formatted_elapsed)
 
     def __init__(
         self,
         *,
         show_recycle_actions: bool = False,
-        on_logs: Callable[[str], None] | None = None,
+        on_logs: Callable | None = None,
         on_details: Callable[[dict], None] | None = None,
         on_retry: Callable[[str], None] | None = None,
         on_stop: Callable[[str], None] | None = None,
@@ -456,152 +538,190 @@ class TaskTable(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
-            [tr("任务 ID"), tr("任务名称"), tr("进度"), tr("状态"), tr("操作")]
+            [tr("任务 ID"), tr(self.title), tr("进度"), tr("状态"), tr("操作")]
         )
-        self.table.setAccessibleName("生成任务列表")
+        self.table.setAccessibleName(tr(self.accessible_name))
         self.table.setSelectionMode(QAbstractItemView.NoSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.setAlternatingRowColors(False)
         self.table.setShowGrid(False)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(68)
+        self.table.verticalHeader().setDefaultSectionSize(self.row_height)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        if self.progress_width:
+            header.setSectionResizeMode(2, QHeaderView.Fixed)
+            self.table.setColumnWidth(2, self.progress_width)
         layout.addWidget(self.table)
         self.empty = QLabel(tr("暂无任务"))
         self.empty.setObjectName("emptyState")
         self.empty.setAlignment(Qt.AlignCenter)
-        self.empty.setMinimumHeight(180)
+        self.empty.setMinimumHeight(self.empty_height)
         layout.addWidget(self.empty)
-        self._last_tasks: list[dict] | None = None
-        self._tasks_by_id: dict[str, dict] = {}
-        self._elapsed_labels: dict[str, QLabel] = {}
+        self._tasks: list[dict] = []
+        self._last_tasks: list[tuple] | None = None
+        self._language = current_language()
+        self._elapsed_labels: dict[int, QLabel] = {}
         self.elapsed_timer = QTimer(self)
         self.elapsed_timer.setInterval(1000)
         self.elapsed_timer.timeout.connect(self._update_elapsed_labels)
-        self.elapsed_timer.start()
+
+    def _row_key(self, task: dict) -> tuple:
+        shape = task_identifier(task), task.get("name"), task.get("doc_url"), task.get("status")
+        progress = task.get("current_block"), task.get("total_blocks")
+        return shape, progress, task.get("started_at"), task.get("finished_at")
 
     def set_tasks(self, tasks: list[dict]) -> None:
-        self._tasks_by_id = {task_identifier(task): dict(task) for task in tasks}
-        # 数据未变化时保留现有 cellWidget，避免定时刷新导致键盘焦点丢失。
-        if self._last_tasks == tasks:
-            self._update_elapsed_labels()
+        # 仅比较会影响单元格的标量，日志和结果不进入深拷贝；按钮始终读取本轮快照。
+        self._tasks = list(tasks)
+        language = current_language()
+        previous = self._last_tasks if language == self._language else None
+        keys = [self._row_key(task) for task in tasks]
+        if previous == keys:
             return
-        self._last_tasks = copy.deepcopy(tasks)
-        self._elapsed_labels.clear()
-        self.table.setVisible(bool(tasks))
-        self.empty.setVisible(not tasks)
-        self.table.setRowCount(len(tasks))
-        for row, task in enumerate(tasks):
-            self._fill_row(row, task)
+        # 对齐行号后只替换发生变化的行，保留其他行的键盘焦点和动画。
+        if previous is None or len(previous) != len(tasks):
+            self.table.setVisible(bool(tasks))
+            self.empty.setVisible(not tasks)
+            self.table.setRowCount(len(tasks))
+            self._elapsed_labels = {
+                row: label for row, label in self._elapsed_labels.items() if row < len(tasks)
+            }
+        for row, key in enumerate(keys):
+            old = previous[row] if previous and row < len(previous) else None
+            if old == key:
+                continue
+            # 结构未变时保留本行按钮焦点和动画帧，避免每一次进度变化都重建整行。
+            if old is None or old[0] != key[0]:
+                self._fill_row(row, tasks[row])
+            cell = self.table.cellWidget(row, 2)
+            self._update_progress(cell, tasks[row])
+            cell.elapsed.setText(self.elapsed(tasks[row]))
+            if self._time_changes(tasks[row]):
+                self._elapsed_labels[row] = cell.elapsed
+            else:
+                self._elapsed_labels.pop(row, None)
+        self._last_tasks = keys
+        self._language = language
+        self._sync_elapsed_timer()
 
-    def _fill_row(self, row: int, task: dict) -> None:
-        task_id = task_identifier(task)
-        id_item = QTableWidgetItem(task_id)
-        id_item.setTextAlignment(Qt.AlignCenter)
-        self.table.setItem(row, 0, id_item)
+    def _sync_elapsed_timer(self) -> None:
+        # 不在后台为历史任务和隐藏页面反复格式化耗时。
+        if self._elapsed_labels and self.isVisible():
+            if not self.elapsed_timer.isActive():
+                self.elapsed_timer.start()
+        else:
+            self.elapsed_timer.stop()
 
-        name_button = QPushButton(str(task.get("name") or "正在读取需求文档名称…"))
-        name_button.setObjectName("tableLink")
-        name_button.setToolTip(str(task.get("doc_url") or ""))
-        if self.on_details:
-            name_button.clicked.connect(
-                lambda _checked=False, value=dict(task): self.on_details(value)
-            )
-        self.table.setCellWidget(row, 1, name_button)
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
+        if self._tasks and self._language != current_language():
+            self.set_tasks(self._tasks)
+        self._update_elapsed_labels()
+        self._sync_elapsed_timer()
 
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self.elapsed_timer.stop()
+        super().hideEvent(event)
+
+    def _update_elapsed_labels(self) -> None:
+        for row, label in self._elapsed_labels.items():
+            label.setText(self.elapsed(self._tasks[row]))
+
+    def _time_changes(self, task: dict) -> bool:
+        return bool(task.get("started_at") and not task.get("finished_at"))
+
+    def _name_button(self, task: dict) -> QPushButton:
+        button = QPushButton(str(task.get("name") or tr("正在读取需求文档名称…")))
+        button.setToolTip(str(task.get("doc_url") or ""))
+        return button
+
+    def _bind_task(self, button: QPushButton, row: int, action: Callable) -> None:
+        # Qt 延迟销毁已移除的单元格。回调不能成为表格的最后一个强引用，
+        # 否则销毁按钮时会重入父表析构。旧按钮也不能操作后来占用同一行的任务。
+        owner = ref(self)
+        task_id = task_identifier(self._tasks[row])
+
+        def invoke():
+            table = owner()
+            if table is None or row >= len(table._tasks):
+                return
+            task = table._tasks[row]
+            if task_identifier(task) == task_id:
+                action(table, task)
+
+        button.clicked.connect(invoke)
+
+    def _progress_cell(self, task: dict, row: int) -> ProgressCell:
+        cell = ProgressCell(str(task.get("status") or "failed"))
+        cell.top.setSpacing(6)
+        cell.count.setObjectName("tableLink")
+        cell.count.setToolTip(tr("查看执行日志"))
+        if self.on_logs:
+            self._bind_task(cell.count, row, lambda table, item: table.on_logs(task_identifier(item)))
+        return cell
+
+    def _update_progress(self, cell: ProgressCell, task: dict) -> None:
         current = int(task.get("current_block") or 0)
         total = int(task.get("total_blocks") or 0)
         percent = min(100, int(current * 100 / total)) if total else (
             100 if task.get("status") in {"completed", "partial_failure"} else 0
         )
-        progress_widget = QWidget()
-        progress_layout = QVBoxLayout(progress_widget)
-        progress_layout.setContentsMargins(8, 3, 8, 3)
-        progress_layout.setSpacing(1)
-        progress_top = QHBoxLayout()
-        progress_top.setSpacing(6)
-        progress_top.addWidget(StatusIndicator(str(task.get("status") or "failed")))
-        progress_top.addWidget(QLabel(f"{percent}%"))
-        block_button = QPushButton(f"{current}/{total}")
-        block_button.setObjectName("tableLink")
-        block_button.setToolTip("查看执行日志")
-        block_button.setAccessibleName(
-            f"查看任务 {task_id} 的执行日志，当前进度 {current}/{total}"
-        )
-        if self.on_logs:
-            block_button.clicked.connect(
-                lambda _checked=False, value=task_id: self.on_logs(value)
+        cell.percent.setText(f"{percent}%")
+        cell.count.setText(f"{current}/{total}")
+        cell.count.setAccessibleName(
+            tr(
+                "查看任务 {task_id} 的执行日志，当前进度 {current}/{total}",
+                task_id=task_identifier(task), current=current, total=total,
             )
-        progress_top.addWidget(block_button)
-        progress_layout.addLayout(progress_top)
-        elapsed = QLabel(formatted_elapsed(task))
-        elapsed.setObjectName("tableElapsed")
-        progress_layout.addWidget(elapsed)
-        self._elapsed_labels[task_id] = elapsed
-        self.table.setCellWidget(row, 2, progress_widget)
+        )
 
-        status = tr(STATUS_TEXT.get(str(task.get("status")), str(task.get("status") or "未知")))
-        status_item = QTableWidgetItem(status)
-        status_item.setTextAlignment(Qt.AlignCenter)
-        self.table.setItem(row, 3, status_item)
+    def _status_text(self, state: str) -> str:
+        return tr(STATUS_TEXT.get(state, state or "未知"))
+
+    def _fill_row(self, row: int, task: dict) -> None:
+        task_id = task_identifier(task)
+        state = str(task.get("status") or "")
+        for col, text in ((0, task_id), (3, self._status_text(state))):
+            item = QTableWidgetItem(text)
+            item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(row, col, item)
+        name = self._name_button(task)
+        name.setObjectName("tableLink")
+        if self.on_details:
+            self._bind_task(name, row, lambda table, item: table.on_details(dict(item)))
+        self.table.setCellWidget(row, 1, name)
+
+        self.table.setCellWidget(row, 2, self._progress_cell(task, row))
 
         actions = QWidget()
-        action_layout = QHBoxLayout(actions)
-        action_layout.setContentsMargins(6, 0, 6, 0)
-        action_layout.setSpacing(6)
+        buttons = QHBoxLayout(actions)
+        buttons.setContentsMargins(6, 0, 6, 0)
+        buttons.setSpacing(6)
+
+        def add(label, callback, *, danger=False, enabled=True):
+            button = QPushButton(tr(label))
+            button.setObjectName("dangerCompact" if danger else "compact")
+            button.setEnabled(enabled)
+            if callback:
+                button.clicked.connect(lambda: callback(task_id))
+            buttons.addWidget(button)
+            return button
+
         if self.show_recycle_actions:
-            restore = QPushButton("恢复")
-            restore.setObjectName("compact")
-            if self.on_restore:
-                restore.clicked.connect(
-                    lambda _checked=False, value=task_id: self.on_restore(value)
-                )
-            action_layout.addWidget(restore)
+            add("恢复", self.on_restore)
         else:
-            is_active = task.get("status") in _ACTIVE_UI_STATUSES
-            if is_active:
-                stop = QPushButton(tr("停止"))
-                stop.setObjectName("dangerCompact")
-                if self.on_stop:
-                    stop.clicked.connect(
-                        lambda _checked=False, value=task_id: self.on_stop(value)
-                    )
-                action_layout.addWidget(stop)
-            else:
-                retry = QPushButton(tr("重新生成"))
-                retry.setObjectName("compact")
-                if self.on_retry:
-                    retry.clicked.connect(
-                        lambda _checked=False, value=task_id: self.on_retry(value)
-                    )
-                action_layout.addWidget(retry)
-            recover = QPushButton(tr("检测恢复"))
-            recover.setObjectName("compact")
-            recover.setEnabled(not is_active)
-            delete = QPushButton(tr("删除"))
-            delete.setObjectName("dangerCompact")
-            if self.on_delete:
-                delete.clicked.connect(
-                    lambda _checked=False, value=task_id: self.on_delete(value)
-                )
-            if self.on_recover:
-                recover.clicked.connect(
-                    lambda _checked=False, value=task_id: self.on_recover(value)
-                )
-            action_layout.addWidget(recover)
-            action_layout.addWidget(delete)
+            self._task_actions(state, add)
         self.table.setCellWidget(row, 4, actions)
 
-    def _update_elapsed_labels(self) -> None:
-        for task_id, label in list(self._elapsed_labels.items()):
-            task = self._tasks_by_id.get(task_id)
-            if task is not None and label is not None:
-                label.setText(formatted_elapsed(task))
+    def _task_actions(self, state: str, add: Callable) -> None:
+        active = state in self.active_states
+        if active:
+            add("停止", self.on_stop, danger=True)
+        else:
+            add("重新生成", self.on_retry)
+        add("检测恢复", self.on_recover, enabled=not active)
+        add("删除", self.on_delete, danger=True)
 
 
 class RecoveryDialog(QDialog):

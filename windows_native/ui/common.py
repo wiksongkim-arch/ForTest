@@ -598,6 +598,21 @@ class BasePage(QWidget):
         self.content.addStretch(1)
 
 
+class TaskPage(BasePage):
+    """生成和部署页面共用的本地任务操作流程。"""
+
+    def run_task_action(self, action: Callable, *, title: str = "", message: str = "") -> None:
+        # 仅需确认的操作提供标题与提示。取消或失败时不刷新，避免干扰其他任务。
+        if title and not confirm_action(self, title, message):
+            return
+        try:
+            action()
+        except Exception as exc:
+            self.show_error(str(exc))
+            return
+        self.refresh_tasks()
+
+
 def status_label(text: str = "") -> QLabel:
     label = QLabel(text)
     label.setObjectName("muted")

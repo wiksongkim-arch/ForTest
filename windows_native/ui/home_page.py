@@ -15,9 +15,8 @@ from PySide6.QtWidgets import (
 )
 
 from windows_native.ui.common import (
-    BasePage,
+    TaskPage,
     card,
-    confirm_action,
     open_target,
     status_label,
 )
@@ -34,7 +33,7 @@ if TYPE_CHECKING:
     from windows_native.native_service import NativeService
 
 
-class HomePage(BasePage):
+class HomePage(TaskPage):
     """展示持久化任务队列并提供任务入口。"""
 
     modify_config_requested = Signal()
@@ -119,7 +118,7 @@ class HomePage(BasePage):
         self.poll_timer = QTimer(self)
         self.poll_timer.setInterval(700)
         self.poll_timer.timeout.connect(self.refresh_tasks)
-        self.poll_timer.start()
+        # 初始快照仍同步展示，定时轮询只在页面可见时启动。
         self.refresh_tasks()
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt API
@@ -160,7 +159,12 @@ class HomePage(BasePage):
         self.apply_document(document)
 
     def refresh_tasks(self) -> None:
-        tasks = self.task_manager.list_tasks(include_trashed=False)
+        # 轮询仅取表格字段；旧版任务管理器仍可提供完整快照。
+        summaries = getattr(self.task_manager, "list_task_summaries", None)
+        tasks = (
+            summaries() if callable(summaries)
+            else self.task_manager.list_tasks(include_trashed=False)
+        )
         self.task_table.set_tasks(tasks)
         self.active_label.setText(
             tr("进行中：{count}", count=self.task_manager.active_count())
@@ -185,29 +189,16 @@ class HomePage(BasePage):
         self.refresh_tasks()
 
     def retry_task(self, task_id: str) -> None:
-        try:
-            self.task_manager.retry(task_id)
-        except Exception as exc:
-            self.show_error(str(exc))
-            return
-        self.refresh_tasks()
+        self.run_task_action(lambda: self.task_manager.retry(task_id))
 
     def stop_task(self, task_id: str) -> None:
         """二次确认后精确停止当前任务，不影响其它并行任务。"""
 
-        confirmed = confirm_action(
-            self,
-            "停止任务",
-            "确定强制停止当前任务吗？已生成到远端的部分内容可能保留。",
+        self.run_task_action(
+            lambda: self.task_manager.stop_task(task_id),
+            title="停止任务",
+            message="确定强制停止当前任务吗？已生成到远端的部分内容可能保留。",
         )
-        if not confirmed:
-            return
-        try:
-            self.task_manager.stop_task(task_id)
-        except Exception as exc:
-            self.show_error(str(exc))
-            return
-        self.refresh_tasks()
 
     def recover_task(self, task_id: str) -> None:
         """打开只作用于当前任务的检测恢复对话框。"""
@@ -228,19 +219,11 @@ class HomePage(BasePage):
         dialog.show()
 
     def delete_task(self, task_id: str) -> None:
-        confirmed = confirm_action(
-            self,
-            "删除任务",
-            "确定将这个任务移入回收站吗？任务记录和生成结果不会被物理删除。",
+        self.run_task_action(
+            lambda: self.task_manager.trash(task_id),
+            title="删除任务",
+            message="确定将这个任务移入回收站吗？任务记录和生成结果不会被物理删除。",
         )
-        if not confirmed:
-            return
-        try:
-            self.task_manager.trash(task_id)
-        except Exception as exc:
-            self.show_error(str(exc))
-            return
-        self.refresh_tasks()
 
     def open_logs(self, task_id: str) -> None:
         dialog = TaskLogsDialog(self.task_manager, task_id, self)

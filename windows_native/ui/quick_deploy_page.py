@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from windows_native.i18n import tr
 from windows_native.jenkins.errors import JenkinsRefreshCancelled
 from windows_native.ui.common import (
-    BasePage,
+    TaskPage,
     ThemedCheckBox,
     card,
     confirm_action,
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from windows_native.jenkins.service import JenkinsDeploymentService
 
 
-class QuickDeployPage(BasePage):
+class QuickDeployPage(TaskPage):
     """按 Token 配置状态切换引导页和快捷部署功能页。"""
 
     modify_config_requested = Signal()
@@ -91,7 +91,8 @@ class QuickDeployPage(BasePage):
 
         self.task_poll_timer = QTimer(self)
         self.task_poll_timer.setInterval(750)
-        self.task_poll_timer.timeout.connect(self.refresh_tasks)
+        # 启动快照可能在窗口显示前注入；隐藏页面等待重新显示后再读取任务。
+        self.task_poll_timer.timeout.connect(self._poll_visible_tasks)
 
         # 主窗口先完成显示，Keyring 读取再进入后台线程，避免拖慢首屏；隔离自检不读取用户配置。
         if auto_refresh:
@@ -560,14 +561,20 @@ class QuickDeployPage(BasePage):
             self._dialogs.discard(dialog)
             dialog.deleteLater()
 
+    def _poll_visible_tasks(self) -> None:
+        if self.isVisible():
+            self.refresh_tasks()
+
     def refresh_tasks(self) -> None:
         """刷新本地部署任务列表；不会因轮询访问 Jenkins。"""
 
-        list_tasks = getattr(self.service, "list_deployment_tasks", None)
-        if not callable(list_tasks):
-            return
+        # 避免定时读取历史执行和子任务明细，旧服务保留兼容入口。
+        summaries = getattr(self.service, "deployment_task_summaries", None)
         try:
-            tasks = list_tasks(trashed=False)
+            tasks = (
+                summaries() if callable(summaries)
+                else self.service.list_deployment_tasks(trashed=False)
+            )
         except Exception:
             return
         self._apply_deployment_tasks(tasks)
@@ -614,18 +621,11 @@ class QuickDeployPage(BasePage):
         dialog.exec()
 
     def stop_task(self, task_id: str) -> None:
-        if not confirm_action(
-            self,
-            "停止部署任务",
-            "确定停止当前迭代部署吗？正在运行的 Jenkins 构建将被终止。",
-        ):
-            return
-        try:
-            self.service.stop_deployment_task(task_id)
-        except Exception as exc:
-            self.show_error(str(exc))
-            return
-        self.refresh_tasks()
+        self.run_task_action(
+            lambda: self.service.stop_deployment_task(task_id),
+            title="停止部署任务",
+            message="确定停止当前迭代部署吗？正在运行的 Jenkins 构建将被终止。",
+        )
 
     def retry_task(self, task_id: str) -> None:
         """后台重新校验所有分支，避免网络检查阻塞主线程。"""
@@ -636,18 +636,11 @@ class QuickDeployPage(BasePage):
         )
 
     def delete_task(self, task_id: str) -> None:
-        if not confirm_action(
-            self,
-            "删除部署任务",
-            "确定将这个迭代部署任务移入回收站吗？Jenkins 构建不会被删除。",
-        ):
-            return
-        try:
-            self.service.trash_deployment_task(task_id)
-        except Exception as exc:
-            self.show_error(str(exc))
-            return
-        self.refresh_tasks()
+        self.run_task_action(
+            lambda: self.service.trash_deployment_task(task_id),
+            title="删除部署任务",
+            message="确定将这个迭代部署任务移入回收站吗？Jenkins 构建不会被删除。",
+        )
 
     def _set_refreshing(self, refreshing: bool) -> None:
         self._refreshing = bool(refreshing)
