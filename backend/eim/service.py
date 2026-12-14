@@ -90,10 +90,7 @@ class EIMApplicationService:
         return {
             **self.repository.count_overview(),
             "connected": bool(connected),
-            "needs_authorization": sum(
-                item.connection_state is not ConnectionState.CONNECTED
-                for item in connections
-            ),
+            "needs_authorization": len(connections) - len(connected),
             "connections": [self._connection_view(item) for item in connected],
             "self_loop_notice": SELF_LOOP_NOTICE,
             "tasks": tasks,
@@ -148,7 +145,6 @@ class EIMApplicationService:
         if visible[source_id]["name"] != source_name:
             source_name = visible[source_id]["name"]
         destination = self._resolve_destination(connection, destination_url)
-        self.repository.save_destination(destination)
         task = self.repository.create_task(
             EIMTask(
                 name=normalized_name,
@@ -156,7 +152,8 @@ class EIMApplicationService:
                 source_id=source_id,
                 source_name=source_name,
                 destination_id=destination.destination_id,
-            )
+            ),
+            destination=destination,
         )
         self.builder.save_draft(task.task_id, self._default_dsl(destination))
         return self.task_detail(task.task_id)
@@ -216,13 +213,35 @@ class EIMApplicationService:
         task_id: str,
         stable_ids: dict[str, str],
     ) -> dict[str, Any]:
+        return self._update_destination(task_id, stable_ids)
+
+    def refresh_destination(self, task_id: str) -> dict[str, Any]:
+        """重新读取目标结构，不修改目标绑定或业务字段。"""
+
+        return self._update_destination(task_id, None)
+
+    def _update_destination(
+        self, task_id: str, stable_ids: dict[str, str] | None,
+    ) -> dict[str, Any]:
         task = self.repository.get_task(task_id)
         if task is None or task.observed_state is not ObservedState.STOPPED:
-            raise ValueError("任务必须停止后才能修改目标绑定")
+            operation = "刷新目标结构" if stable_ids is None else "修改目标绑定"
+            raise ValueError(f"任务必须停止后才能{operation}")
         destination = self.repository.get_destination(task.destination_id)
         connection = self.repository.get_connection(task.connection_id)
         if destination is None or connection is None:
             raise ValueError("任务连接或归档目标不存在")
+        if stable_ids is not None:
+            self._bind_destination(task_id, destination, stable_ids)
+        adapter = destination_adapter(self.runtime, connection, destination)
+        destination.update_schema(adapter.inspect_schema())
+        self.repository.save_destination(destination)
+        self.repository.update_task_draft(task_id)
+        return self.task_detail(task_id)
+
+    def _bind_destination(
+        self, task_id: str, destination: EIMDestination, stable_ids: dict[str, str],
+    ) -> None:
         requested = {str(key): str(value).strip() for key, value in stable_ids.items()}
         current = dict(destination.stable_ids)
         if destination.destination_type is DestinationType.DINGTALK_SHEET:
@@ -249,25 +268,6 @@ class EIMApplicationService:
                 "table_id": str(current.get("table_id") or ""),
                 "event_key_field_id": selected,
             }
-        else:
-            destination.stable_ids = current
-        self._refresh_destination_schema(destination, connection)
-        self.repository.update_task_draft(task_id)
-        return self.task_detail(task_id)
-
-    def refresh_destination(self, task_id: str) -> dict[str, Any]:
-        """重新读取目标结构，不修改目标绑定或业务字段。"""
-
-        task = self.repository.get_task(task_id)
-        if task is None or task.observed_state is not ObservedState.STOPPED:
-            raise ValueError("任务必须停止后才能刷新目标结构")
-        destination = self.repository.get_destination(task.destination_id)
-        connection = self.repository.get_connection(task.connection_id)
-        if destination is None or connection is None:
-            raise ValueError("任务连接或归档目标不存在")
-        self._refresh_destination_schema(destination, connection)
-        self.repository.update_task_draft(task_id)
-        return self.task_detail(task_id)
 
     def build_task(
         self,
@@ -299,7 +299,7 @@ class EIMApplicationService:
         source = self.repository.get_task(task_id)
         if source is None:
             raise KeyError(f"EIM 任务不存在：{task_id}")
-        copied = self.repository.copy_task(task_id)
+        copied = self.repository.copy_task(task_id, copy_samples=True)
         active = (
             self.repository.get_version(source.active_version_id)
             if source.active_version_id
@@ -311,13 +311,6 @@ class EIMApplicationService:
             else self.builder.load_draft(task_id)
         )
         self.builder.save_draft(copied.task_id, copied_dsl)
-        for sample in self.repository.list_samples(task_id):
-            self.repository.add_sample(
-                copied.task_id,
-                sample["input"],
-                sample["expected"],
-                source="copied",
-            )
         return self.task_detail(copied.task_id)
 
     def delete_task(self, task_id: str) -> dict[str, Any]:
@@ -558,17 +551,6 @@ class EIMApplicationService:
                 errors.append(exc)
         raise ValueError("链接无法识别为可读取的钉钉文档、电子表格或 AI 表格") from errors[-1]
 
-    def _refresh_destination_schema(self, destination, connection) -> None:
-        """复用同一条只读结构探测路径并保留电子表格工作表清单。"""
-
-        adapter = destination_adapter(self.runtime, connection, destination)
-        schema = adapter.inspect_schema()
-        if destination.schema_snapshot.get("sheets") and "sheets" not in schema:
-            schema["sheets"] = destination.schema_snapshot["sheets"]
-        destination.schema_snapshot = schema
-        destination.checked_at = datetime.now(UTC).isoformat(timespec="milliseconds")
-        self.repository.save_destination(destination)
-
     @staticmethod
     def _default_dsl(destination: EIMDestination) -> EIMDSL:
         if destination.destination_type is DestinationType.DINGTALK_DOC:
@@ -578,14 +560,12 @@ class EIMApplicationService:
                 "metadata": "event.id",
                 "media": "media",
             }
-            action = "append"
         elif destination.destination_type is DestinationType.DINGTALK_SHEET:
             headers = [str(item) for item in destination.schema_snapshot.get("headers") or []]
             data_column = next((item for item in headers if item != "_eim_event_id"), None)
             mappings = {"_eim_event_id": "event.id"}
             if data_column:
                 mappings[data_column] = "message.text"
-            action = "append"
         else:
             fields = destination.schema_snapshot.get("writable_fields") or []
             event_field = destination.stable_ids.get("event_key_field_id")
@@ -611,8 +591,7 @@ class EIMApplicationService:
                 mappings[first_text] = "message.text"
             elif first_attachment:
                 mappings[first_attachment] = "media"
-            action = "upsert"
-        return EIMDSL(mappings=mappings, destination_action=action)
+        return EIMDSL(mappings=mappings, destination_action=destination.destination_type.action)
 
     @staticmethod
     def _connection_view(value) -> dict[str, Any]:

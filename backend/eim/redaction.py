@@ -43,37 +43,18 @@ def _redact_sample_text(value: str) -> str:
 def redact_structure(value: Any, *, _depth: int = 0) -> Any:
     """递归清理不可信载荷；限制深度和项目数以防异常事件耗尽资源。"""
 
-    if _depth > _MAX_DEPTH:
-        return "<redacted: depth limit>"
-    if isinstance(value, dict):
-        result: dict[str, Any] = {}
-        for index, (key, item) in enumerate(value.items()):
-            if index >= _MAX_ITEMS:
-                result["<truncated>"] = True
-                break
-            name = str(key)[:256]
-            result[name] = (
-                "<redacted>"
-                if _SENSITIVE_KEY.search(name)
-                else redact_structure(item, _depth=_depth + 1)
-            )
-        return result
-    if isinstance(value, (list, tuple)):
-        return [
-            redact_structure(item, _depth=_depth + 1)
-            for item in value[:_MAX_ITEMS]
-        ]
-    if isinstance(value, str):
-        return _redact_sample_text(value)
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    return redact_text(value)
+    return _clean(value, _depth, strict=True)
 
 
 def sanitize_payload(value: Any, *, _depth: int = 0) -> Any:
     """保留普通消息内容，只清理敏感键及带明显凭证标记的字符串。"""
 
-    if _depth > _MAX_DEPTH:
+    return _clean(value, _depth, strict=False)
+
+
+def _clean(value: Any, depth: int, *, strict: bool) -> Any:
+    # 两种策略共享相同的递归深度、容量和敏感键限制，只有普通字符串的保留范围不同。
+    if depth > _MAX_DEPTH:
         return "<redacted: depth limit>"
     if isinstance(value, dict):
         result: dict[str, Any] = {}
@@ -85,12 +66,14 @@ def sanitize_payload(value: Any, *, _depth: int = 0) -> Any:
             result[name] = (
                 "<redacted>"
                 if _SENSITIVE_KEY.search(name)
-                else sanitize_payload(item, _depth=_depth + 1)
+                else _clean(item, depth + 1, strict=strict)
             )
         return result
     if isinstance(value, (list, tuple)):
-        return [sanitize_payload(item, _depth=_depth + 1) for item in value[:_MAX_ITEMS]]
+        return [_clean(item, depth + 1, strict=strict) for item in value[:_MAX_ITEMS]]
     if isinstance(value, str):
+        if strict:
+            return _redact_sample_text(value)
         lowered = value.casefold()
         return (
             redact_text(value)

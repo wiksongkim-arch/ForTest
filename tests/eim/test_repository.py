@@ -479,6 +479,8 @@ def test_v5_upgrade_indexes_only_today_and_preserves_existing_rows(tmp_path, mon
             DROP INDEX idx_eim_outbox_daily;
             DROP INDEX idx_eim_inbox_event;
             DROP INDEX idx_eim_outbox_event;
+            DROP INDEX idx_eim_logs_task_id;
+            DROP INDEX idx_eim_samples_task_time;
         ''')
     repo.close()
     upgraded = EIMRepository(repo.database_path)
@@ -498,6 +500,14 @@ def test_v5_upgrade_indexes_only_today_and_preserves_existing_rows(tmp_path, mon
         assert db.execute("SELECT version FROM eim_schema_version").fetchone()[0] == 5
         assert db.execute("SELECT COUNT(*) FROM eim_event_inbox").fetchone()[0] == 4
         assert db.execute("SELECT COUNT(*) FROM eim_delivery_outbox").fetchone()[0] == 4
+        for table, order in (("eim_logs", "log_id DESC"), ("eim_samples", "created_at")):
+            # 旧库首次启动后，任务详情不再对全部历史记录建临时排序表。
+            plan = db.execute(
+                f"EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE task_id=? ORDER BY {order} LIMIT 200",
+                (first.task_id,),
+            ).fetchall()
+            assert not any("TEMP B-TREE" in row["detail"] for row in plan)
+            assert any("SEARCH" in row["detail"] for row in plan)
         # 固定执行计划的关键属性，避免机器负载引起耗时断言抖动。
         metrics = [sql for sql in queries if "eim_delivery_outbox" in sql or "eim_event_inbox" in sql]
         assert len(metrics) == 3
@@ -548,4 +558,77 @@ def test_parallel_leases_and_claims_are_exclusive(tmp_path) -> None:
     assert len({item[0] for item in results}) == 6
     assert sum(item[1] for item in results) == sum(item[2] for item in results) == 1
     assert len(repo._idle) <= 4
+    repo.close()
+
+
+def test_event_write_batch_is_atomic_and_reusable_after_failure(tmp_path: Path) -> None:
+    repo, task = _repository(tmp_path)
+    event = _event(task.connection_id)
+    # 模拟入箱、状态和日志之间失败；并行读者必须看到此前已提交的快照。
+    with pytest.raises(RuntimeError, match="中断"), repo.write_batch():
+        assert repo.insert_event(task.task_id, event)
+        repo.touch_task(task.task_id, event.occurred_at)
+        repo.append_log(task_id=task.task_id, stage="receive", result="received")
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            assert worker.submit(repo.get_task, task.task_id).result(timeout=5) == task
+        raise RuntimeError("写入中断")
+    assert not repo.list_logs(task_id=task.task_id)
+    assert repo.get_task(task.task_id) == task
+    with repo.write_batch():
+        assert repo.insert_event(task.task_id, event)
+        repo.touch_task(task.task_id, event.occurred_at)
+    assert repo.get_task(task.task_id).last_activity_at == event.occurred_at
+    repo.close()
+
+
+def test_failed_bulk_sample_rolls_back_new_destination_task_and_audit(tmp_path: Path) -> None:
+    repo, task = _repository(tmp_path)
+    target = repo.get_destination(task.destination_id).model_copy(update={"destination_id": "new-target"})
+    imported = EIMTask(
+        name="导入任务", connection_id=task.connection_id, destination_id=target.destination_id,
+        source_id=task.source_id, source_name=task.source_name,
+    )
+    # 第二行模拟数据库拒绝写入，首行、目标及任务也不能残留。
+    with repo._connect() as db:
+        db.execute(
+            """CREATE TRIGGER fail_sample BEFORE INSERT ON eim_samples WHEN NEW.source='bad'
+               BEGIN SELECT RAISE(ABORT,'bad sample'); END"""
+        )
+    samples = [{"input": {}, "expected": {}, "source": label} for label in ("ok", "bad")]
+    with pytest.raises(sqlite3.IntegrityError, match="bad sample"):
+        repo.create_task(imported, destination=target, samples=samples)
+    assert repo.get_destination(target.destination_id) is None
+    assert repo.list_tasks() == [task]
+    assert not repo.list_samples(imported.task_id)
+    assert len(list(repo.export_rows("eim_audit_log"))) == 1
+    repo.close()
+
+
+def test_claim_decode_failure_restores_whole_batch(tmp_path: Path) -> None:
+    repo, task = _repository(tmp_path)
+    repo.transition_observed(task.task_id, ObservedState.STARTING, desired=DesiredState.RUNNING)
+    for key in ("first", "last"):
+        assert repo.insert_event(task.task_id, _event(task.connection_id, key))
+    repo._write("UPDATE eim_event_inbox SET payload_json=? WHERE event_id='last'", ("{",))
+    with pytest.raises(json.JSONDecodeError):
+        repo.claim_events()
+    rows = repo._rows("SELECT processing_state FROM eim_event_inbox")
+    assert [row[0] for row in rows] == ["received", "received"]
+    repo.close()
+
+
+def test_noncontiguous_claim_leaves_deferred_and_stopped_tasks_untouched(tmp_path: Path) -> None:
+    repo, task = _repository(tmp_path)
+    stopped = repo.copy_task(task.task_id)
+    repo.transition_observed(task.task_id, ObservedState.STARTING, desired=DesiredState.RUNNING)
+    # 领取范围中间的事件仍不能处理，主键范围优化不得越过暂停任务和重试门禁。
+    for item, key in ((task, "first"), (stopped, "stopped"), (task, "deferred"), (task, "last")):
+        assert repo.insert_event(item.task_id, _event(item.connection_id, key))
+    repo._write(
+        "UPDATE eim_event_inbox SET next_retry_at=? WHERE event_id='deferred'",
+        ("2999-01-01T00:00:00+00:00",),
+    )
+    assert [item["event_id"] for item in repo.claim_events()] == ["first", "last"]
+    rows = repo._rows("SELECT event_id FROM eim_event_inbox WHERE processing_state='received'")
+    assert {row[0] for row in rows} == {"stopped", "deferred"}
     repo.close()

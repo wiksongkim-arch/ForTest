@@ -7,6 +7,7 @@ import http.client
 import ipaddress
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -542,37 +543,21 @@ class DingTalkAITableAdapter(_BaseAdapter):
         return {"base_id": base_id, "table_id": table_id, "fields": fields, "writable_fields": writable}
 
     def target_fields(self) -> set[str]:
-        fields = self.destination.schema_snapshot.get("writable_fields") or []
-        return {
-            str(item.get("fieldId") or item.get("field_id"))
-            for item in fields
-            if isinstance(item, dict)
-        }
+        return self._fields_by_type()
 
-    def _attachment_fields(self) -> set[str]:
+    def _fields_by_type(self, kind: str | None = None) -> set[str]:
         fields = self.destination.schema_snapshot.get("writable_fields") or []
         return {
             str(item.get("fieldId") or item.get("field_id"))
             for item in fields
             if isinstance(item, dict)
-            and str(item.get("type") or item.get("fieldType") or "").casefold()
-            == _ATTACHMENT_FIELD_TYPE
-        }
-
-    def _user_fields(self) -> set[str]:
-        fields = self.destination.schema_snapshot.get("writable_fields") or []
-        return {
-            str(item.get("fieldId") or item.get("field_id"))
-            for item in fields
-            if isinstance(item, dict)
-            and str(item.get("type") or item.get("fieldType") or "").casefold()
-            == _USER_FIELD_TYPE
+            and (kind is None or str(item.get("type") or item.get("fieldType") or "").casefold() == kind)
         }
 
     def validate_values(self, values: dict[str, Any]) -> None:
-        for field in self._user_fields() & set(values):
+        for field in self._fields_by_type(_USER_FIELD_TYPE) & set(values):
             self._user_value(values[field])
-        for field in self._attachment_fields() & set(values):
+        for field in self._fields_by_type(_ATTACHMENT_FIELD_TYPE) & set(values):
             value = values[field]
             if value not in (None, [], {}) and not _media_assets(value):
                 raise ValueError(f"AI 表格附件字段 {field} 必须映射 media_assets")
@@ -586,13 +571,15 @@ class DingTalkAITableAdapter(_BaseAdapter):
         """把事件开放 ID 精确解析为 AI 表格人员字段要求的 userId。"""
 
         result = dict(values)
-        user_id = ""
-        for target, source in mappings.items():
-            if target not in self._user_fields() or source not in {"sender.id", "sender.name"}:
-                continue
-            if not user_id:
+        # 普通映射无需扫描表结构。人员映射只筛一次字段、解析一次发送者，不在每一列重扫全表。
+        senders = {key for key, source in mappings.items() if source in {"sender.id", "sender.name"}}
+        if senders:
+            targets = senders & self._fields_by_type(_USER_FIELD_TYPE)
+            if targets:
                 user_id = self._resolve_sender_user_id(event.sender_id, event.sender_name)
-            result[target] = user_id
+                for target in mappings:
+                    if target in targets:
+                        result[target] = user_id
         return result
 
     def _resolve_sender_user_id(self, open_dingtalk_id: str, sender_name: str) -> str:
@@ -689,10 +676,10 @@ class DingTalkAITableAdapter(_BaseAdapter):
         if unknown:
             raise ValueError(f"AI 表格目标字段不存在或只读：{', '.join(sorted(unknown))}")
         self.validate_values(cells)
-        for field in self._user_fields() & set(cells):
+        for field in self._fields_by_type(_USER_FIELD_TYPE) & set(cells):
             cells[field] = self._user_value(cells[field])
         cache = media_cache if media_cache is not None else {}
-        for field in self._attachment_fields() & set(cells):
+        for field in self._fields_by_type(_ATTACHMENT_FIELD_TYPE) & set(cells):
             cells[field] = self._attachment_tokens(
                 base_id,
                 _media_assets(cells[field]),
@@ -824,19 +811,10 @@ def destination_adapter(
 
 
 def _find_scalar(value: Any, keys: tuple[str, ...]) -> Any:
-    if isinstance(value, dict):
+    for item in _find_dicts(value):
         for key in keys:
-            if value.get(key) not in (None, ""):
-                return value[key]
-        for item in value.values():
-            found = _find_scalar(item, keys)
-            if found not in (None, ""):
-                return found
-    elif isinstance(value, list):
-        for item in value:
-            found = _find_scalar(item, keys)
-            if found not in (None, ""):
-                return found
+            if item.get(key) not in (None, ""):
+                return item[key]
     return None
 
 
@@ -852,16 +830,16 @@ def _find_list(value: Any, keys: tuple[str, ...]) -> list[Any]:
     return []
 
 
-def _find_dicts(value: Any) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
+def _find_dicts(value: Any) -> Iterator[dict[str, Any]]:
+    """按原来的深度优先顺序惰性读取，命中后不遍历剩余响应。"""
+
     if isinstance(value, dict):
-        result.append(value)
-        for item in value.values():
-            result.extend(_find_dicts(item))
-    elif isinstance(value, list):
-        for item in value:
-            result.extend(_find_dicts(item))
-    return result
+        yield value
+        value = value.values()
+    elif not isinstance(value, list):
+        return
+    for item in value:
+        yield from _find_dicts(item)
 
 
 def _media_assets(value: Any) -> list[dict[str, Any]]:

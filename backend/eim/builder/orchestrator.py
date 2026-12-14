@@ -21,7 +21,9 @@ from backend.eim.destinations.dingtalk import destination_adapter
 from backend.eim.models import (
     BuildState,
     ConnectionState,
+    EIMConnection,
     EIMDSL,
+    EIMTask,
     EIMTaskVersion,
     ensure_editable,
     new_ulid,
@@ -286,57 +288,46 @@ class EIMBuilder:
             return {"fields": source_fields()}, dsl, proposed
         if name == "inspect_destination_schema":
             self._only(arguments)
-            return self._destination(task_id).schema_snapshot, dsl, proposed
+            task = self.repository.get_task(task_id)
+            if task is None:
+                raise KeyError(f"EIM 任务不存在：{task_id}")
+            return self._destination(task.destination_id).schema_snapshot, dsl, proposed
         if name == "read_dsl":
             self._only(arguments)
             return dsl.model_dump(mode="json"), dsl, proposed
-        if name == "propose_patch":
+        if name in {"propose_patch", "apply_patch"}:
             self._only(arguments, "patch")
-            patch = arguments.get("patch")
+            proposing = name == "propose_patch"
+            patch = arguments.get("patch", None if proposing else proposed)
             if not isinstance(patch, dict):
-                raise ValueError("propose_patch.patch 必须是对象")
-            return {"accepted": True}, dsl, patch
-        if name == "apply_patch":
-            self._only(arguments, "patch")
-            patch = arguments.get("patch", proposed)
-            if not isinstance(patch, dict):
+                if proposing:
+                    raise ValueError("propose_patch.patch 必须是对象")
                 raise ValueError("apply_patch 之前必须提供 patch")
+            if proposing:
+                return {"accepted": True}, dsl, patch
             merged = _merge_patch(dsl.model_dump(mode="json"), patch)
             updated = EIMDSL.model_validate(merged)
             return {"dsl": updated.model_dump(mode="json")}, updated, None
-        if name == "add_sample":
+        if name in {"add_sample", "run_simulation"}:
             self._only(arguments, "input", "expected")
             input_value, expected = arguments.get("input"), arguments.get("expected")
-            if not isinstance(input_value, dict) or not isinstance(expected, dict):
-                raise ValueError("add_sample 必须提供对象 input/expected")
-            if len(staged_samples) >= 100:
-                raise ValueError("单次构建最多新增 100 个样例")
+            if name == "add_sample":
+                if not isinstance(input_value, dict) or not isinstance(expected, dict):
+                    raise ValueError("add_sample 必须提供对象 input/expected")
+                if len(staged_samples) >= 100:
+                    raise ValueError("单次构建最多新增 100 个样例")
+            elif not isinstance(input_value, dict):
+                raise ValueError("run_simulation.input 必须是事件对象")
             # 先验证、暂存在会话内；发布事务成功前不污染任务样例。
-            simulate(
-                dsl,
-                input_value,
-                expected=expected,
-                target_fields=self._target_fields(task_id),
-            )
-            staged_samples.append(
-                {"source": "ai", "input": input_value, "expected": expected}
-            )
-            return {"staged_sample": len(staged_samples)}, dsl, proposed
+            result = simulate(dsl, input_value, expected=expected, target_fields=self._target_fields(task_id))
+            if name == "add_sample":
+                staged_samples.append({"source": "ai", "input": input_value, "expected": expected})
+                result = {"staged_sample": len(staged_samples)}
+            return result, dsl, proposed
         if name == "run_static_validation":
             self._only(arguments)
             compile_dsl(dsl, target_fields=self._target_fields(task_id))
             return {"valid": True}, dsl, proposed
-        if name == "run_simulation":
-            self._only(arguments, "input", "expected")
-            if not isinstance(arguments.get("input"), dict):
-                raise ValueError("run_simulation.input 必须是事件对象")
-            result = simulate(
-                dsl,
-                arguments["input"],
-                expected=arguments.get("expected"),
-                target_fields=self._target_fields(task_id),
-            )
-            return result, dsl, proposed
         if name == "run_regression":
             self._only(arguments)
             result = run_samples(
@@ -345,15 +336,15 @@ class EIMBuilder:
                 target_fields=self._target_fields(task_id),
             )
             return result, dsl, proposed
-        if name == "run_connection_preflight":
+        if name in {"run_connection_preflight", "run_destination_preflight"}:
             self._only(arguments)
             task = self.repository.get_task(task_id)
             assert task
-            connection = self.connector.refresh(task.connection_id)
-            return {"state": str(connection.connection_state)}, dsl, proposed
-        if name == "run_destination_preflight":
-            self._only(arguments)
-            return self._refresh_destination(task_id).schema_snapshot, dsl, proposed
+            if name == "run_connection_preflight":
+                connection = self.connector.refresh(task.connection_id)
+                return {"state": str(connection.connection_state)}, dsl, proposed
+            adapter = self._adapter(task, refresh=True)
+            return adapter.destination.schema_snapshot, dsl, proposed
         if name in {"publish_version", "explain_failure", "finish"}:
             self._only(arguments, "reason")
             return {"deferred_to_trusted_builder": name == "publish_version"}, dsl, proposed
@@ -376,22 +367,15 @@ class EIMBuilder:
         connection = self.connector.refresh(task.connection_id)
         if connection.connection_state is not ConnectionState.CONNECTED:
             raise ValueError("钉钉连接预检未通过")
-        destination = self._refresh_destination(task_id)
-        adapter = destination_adapter(self.runtime, connection, destination)
+        adapter = self._adapter(task, connection, refresh=True)
         compiled = compile_dsl(dsl, target_fields=adapter.target_fields())
-        expected_action = {
-            "dingtalk_doc": "append",
-            "dingtalk_sheet": "append",
-            "dingtalk_aitable": "upsert",
-        }[str(destination.destination_type)]
-        if compiled.dsl.destination_action != expected_action:
-            raise ValueError(f"当前归档目标只允许 {expected_action} 动作")
+        adapter.destination.destination_type.validate_action(compiled.dsl.destination_action)
         if hasattr(adapter, "validate_write_capability"):
             adapter.validate_write_capability()
         samples = [*self.repository.list_samples(task_id), *staged_samples]
         if not samples:
             raise ValueError("部署前至少需要一个脱敏样例")
-        evidence = run_samples(dsl, samples, target_fields=adapter.target_fields())
+        evidence = run_samples(compiled, samples)
         if not evidence["passed"]:
             raise ValueError("EIM 样例或回归测试未通过")
         for result in evidence["results"]:
@@ -466,33 +450,25 @@ class EIMBuilder:
             if not self.settings_service.ai_configuration_is_complete(configuration):
                 raise ValueError(f"AI 增强配置不完整：{step.configuration_id}")
 
-    def _refresh_destination(self, task_id: str):
-        task = self.repository.get_task(task_id)
-        assert task
-        connection = self.repository.get_connection(task.connection_id)
-        destination = self._destination(task_id)
-        assert connection
-        adapter = destination_adapter(self.runtime, connection, destination)
-        schema = adapter.inspect_schema()
-        if destination.schema_snapshot.get("sheets") and "sheets" not in schema:
-            schema["sheets"] = destination.schema_snapshot["sheets"]
-        destination.schema_snapshot = schema
-        destination.checked_at = utc_now()
-        return self.repository.save_destination(destination)
-
     def _target_fields(self, task_id: str) -> set[str]:
         task = self.repository.get_task(task_id)
         assert task
-        connection = self.repository.get_connection(task.connection_id)
-        destination = self._destination(task_id)
-        assert connection
-        return destination_adapter(self.runtime, connection, destination).target_fields()
+        return self._adapter(task).target_fields()
 
-    def _destination(self, task_id: str):
-        task = self.repository.get_task(task_id)
-        if task is None:
-            raise KeyError(f"EIM 任务不存在：{task_id}")
-        destination = self.repository.get_destination(task.destination_id)
+    def _adapter(
+        self, task: EIMTask, connection: EIMConnection | None = None, *, refresh: bool = False,
+    ):
+        connection = connection or self.repository.get_connection(task.connection_id)
+        destination = self._destination(task.destination_id)
+        assert connection
+        adapter = destination_adapter(self.runtime, connection, destination)
+        if refresh:
+            destination.update_schema(adapter.inspect_schema())
+            self.repository.save_destination(destination)
+        return adapter
+
+    def _destination(self, destination_id: str):
+        destination = self.repository.get_destination(destination_id)
         if destination is None:
             raise ValueError("EIM 归档目标不存在")
         return destination

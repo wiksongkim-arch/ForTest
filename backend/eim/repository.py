@@ -33,11 +33,43 @@ from backend.eim.redaction import redact_structure, sanitize_payload
 
 _SCHEMA_VERSION = 5
 
+# 可检索的列与模型同名，其余字段只存入完整 JSON。表名、列名只能来自此处白名单。
+_TASK_COLUMNS = (
+    "task_id", "display_id", "name", "connection_id", "destination_id",
+    "build_state", "desired_state", "observed_state", "active_version_id",
+    "draft_revision", "deleted_at", "last_activity_at",
+)
+_MODEL_TABLES = {
+    EIMConnection: (
+        "eim_connections",
+        ("connection_id", "platform", "connection_state", "profile", "checked_at"),
+    ),
+    EIMDestination: (
+        "eim_destinations",
+        ("destination_id", "connection_id", "destination_type", "url", "checked_at"),
+    ),
+    EIMTask: ("eim_tasks", _TASK_COLUMNS),
+    EIMTaskVersion: (
+        "eim_task_versions",
+        ("version_id", "task_id", "content_hash", "status", "created_at"),
+    ),
+}
+_INSERT_SAMPLE = "INSERT INTO eim_samples VALUES (?, ?, ?, ?, ?, ?)"
+
 
 def _json(value: Any) -> str:
     """稳定编码 JSON，便于哈希、导出和差异比较。"""
 
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _decode_row(row: sqlite3.Row, *fields: str) -> dict[str, Any]:
+    """从明确选择的 JSON 列恢复对象，不更改其他列值。"""
+
+    value = dict(row)
+    for field in fields:
+        value[field] = json.loads(value.pop(field + "_json"))
+    return value
 
 
 class EIMRepository:
@@ -47,6 +79,7 @@ class EIMRepository:
         self.database_path = Path(database_path)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
+        self._local = threading.local()
         self._pool_lock = threading.Lock()
         self._idle: list[sqlite3.Connection] | None = []
         self._migrate()
@@ -80,12 +113,34 @@ class EIMRepository:
         connection.close()
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _writer(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        # 仅同线程显式开启的批次共享写连接，普通查询仍按 WAL 规则读取已提交状态。
+        batch = getattr(self._local, "batch", None)
+        if batch is not None:
+            yield batch
+            return
+        with self._write_lock, self._connect() as connection:
+            if immediate:
+                connection.execute("BEGIN IMMEDIATE")
+            yield connection
+
+    def _transaction(self):
         """状态机、版本切换和队列领取必须在读取前取得写锁。"""
 
-        with self._write_lock, self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            yield connection
+        return self._writer(immediate=True)
+
+    @contextmanager
+    def write_batch(self) -> Iterator[None]:
+        """将单个事件的本地写入一起提交；调用方必须在批次外完成网络与媒体操作。"""
+
+        if getattr(self._local, "batch", None) is not None:
+            raise RuntimeError("EIM 写入批次不能嵌套")
+        with self._transaction() as connection:
+            self._local.batch = connection
+            try:
+                yield
+            finally:
+                del self._local.batch
 
     # 返回取出的数据或行数。游标不可越过借用范围，否则调用方可能与下一位借用者并发访问。
     def _one(self, sql: str, params: Sequence[Any]) -> sqlite3.Row | None:
@@ -97,7 +152,7 @@ class EIMRepository:
             return connection.execute(sql, params).fetchall()
 
     def _write(self, sql: str, params: Sequence[Any]) -> int:
-        with self._write_lock, self._connect() as connection:
+        with self._writer() as connection:
             return connection.execute(sql, params).rowcount
 
     def close(self) -> None:
@@ -111,7 +166,7 @@ class EIMRepository:
     def _migrate(self) -> None:
         """迁移只向前创建，不自动删除未知旧字段或业务数据。"""
 
-        with self._write_lock, self._connect() as connection:
+        with self._writer() as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(
                 """
@@ -337,33 +392,32 @@ class EIMRepository:
                 CREATE INDEX IF NOT EXISTS idx_eim_outbox_daily ON eim_delivery_outbox(updated_at, task_id, state);
                 CREATE INDEX IF NOT EXISTS idx_eim_inbox_event ON eim_event_inbox(task_id, event_id);
                 CREATE INDEX IF NOT EXISTS idx_eim_outbox_event ON eim_delivery_outbox(event_id, task_id, state);
+                -- 任务详情只取最近几条日志，按任务与主键定位即可反向读取；样例按原创建顺序回放。
+                CREATE INDEX IF NOT EXISTS idx_eim_logs_task_id ON eim_logs(task_id, log_id);
+                CREATE INDEX IF NOT EXISTS idx_eim_samples_task_time ON eim_samples(task_id, created_at);
                 COMMIT;
                 """
             )
 
-    def save_connection(self, value: EIMConnection) -> EIMConnection:
-        value.updated_at = utc_now()
-        self._write(
-            """
-            INSERT INTO eim_connections(
-                connection_id, platform, connection_state, profile, checked_at, payload
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(connection_id) DO UPDATE SET
-                platform=excluded.platform,
-                connection_state=excluded.connection_state,
-                profile=excluded.profile,
-                checked_at=excluded.checked_at,
-                payload=excluded.payload
-            """,
-            (
-                value.connection_id,
-                value.platform,
-                value.connection_state,
-                value.profile,
-                value.checked_at,
-                value.model_dump_json(),
-            ),
+    @staticmethod
+    def _insert_model(connection: sqlite3.Connection, value) -> None:
+        table, fields = _MODEL_TABLES[type(value)]
+        columns = (*fields, "payload")
+        statement = (
+            f"INSERT INTO {table} ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})"
         )
+        # 任务和版本要求严格新增；连接与目标允许原位更新，不用 REPLACE 触发外键级联。
+        if isinstance(value, (EIMConnection, EIMDestination)):
+            value.updated_at = utc_now()
+            updates = ", ".join(f"{name}=excluded.{name}" for name in columns[1:])
+            statement += f" ON CONFLICT({fields[0]}) DO UPDATE SET {updates}"
+        params = [getattr(value, name) for name in fields]
+        connection.execute(statement, [*params, value.model_dump_json()])
+
+    def save_connection(self, value: EIMConnection) -> EIMConnection:
+        with self._writer() as connection:
+            self._insert_model(connection, value)
         return value
 
     def get_connection(self, connection_id: str) -> EIMConnection | None:
@@ -380,29 +434,8 @@ class EIMRepository:
     def save_destination(self, value: EIMDestination) -> EIMDestination:
         if self.get_connection(value.connection_id) is None:
             raise ValueError("目标引用的 EIM 连接不存在")
-        value.updated_at = utc_now()
-        self._write(
-            """
-            INSERT INTO eim_destinations(
-                destination_id, connection_id, destination_type, url,
-                checked_at, payload
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(destination_id) DO UPDATE SET
-                connection_id=excluded.connection_id,
-                destination_type=excluded.destination_type,
-                url=excluded.url,
-                checked_at=excluded.checked_at,
-                payload=excluded.payload
-            """,
-            (
-                value.destination_id,
-                value.connection_id,
-                value.destination_type,
-                value.url,
-                value.checked_at,
-                value.model_dump_json(),
-            ),
-        )
+        with self._writer() as connection:
+            self._insert_model(connection, value)
         return value
 
     def get_destination(self, destination_id: str) -> EIMDestination | None:
@@ -412,62 +445,41 @@ class EIMRepository:
         )
         return EIMDestination.model_validate_json(row["payload"]) if row else None
 
-    def create_task(self, value: EIMTask) -> EIMTask:
+    def create_task(
+        self,
+        value: EIMTask,
+        *,
+        destination: EIMDestination | None = None,
+        samples: Iterable[dict[str, Any]] = (),
+    ) -> EIMTask:
         if self.get_connection(value.connection_id) is None:
             raise ValueError("任务引用的 EIM 连接不存在")
-        destination = self.get_destination(value.destination_id)
-        if destination is None or destination.connection_id != value.connection_id:
+        target = destination or self.get_destination(value.destination_id)
+        if not target or target.destination_id != value.destination_id or target.connection_id != value.connection_id:
             raise ValueError("任务目标不存在或不属于当前连接")
+        # 大包的脱敏和 JSON 编码在获取写锁之前完成；事务内只做批量落库。
+        rows = list(self._sample_rows(value.task_id, samples))
+        # 导入时目标、任务、样例和审计同生效，任一步失败均不留下孤儿记录。
         with self._transaction() as connection:
-            connection.execute(
-                """
-                INSERT INTO eim_tasks(
-                    task_id, display_id, name, connection_id, destination_id,
-                    build_state, desired_state, observed_state, active_version_id,
-                    draft_revision, deleted_at, last_activity_at, payload
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                self._task_values(value),
-            )
+            if destination is not None:
+                self._insert_model(connection, destination)
+            self._insert_model(connection, value)
+            if rows:
+                connection.executemany(_INSERT_SAMPLE, rows)
             self._append_audit_row(
-                connection,
-                actor="user",
-                action="task.create",
-                task_id=value.task_id,
-                result="success",
+                connection, action="task.create", task_id=value.task_id,
                 details={"display_id": value.display_id},
             )
         return value
 
-    @staticmethod
-    def _task_values(value: EIMTask) -> tuple[Any, ...]:
-        return (
-            value.task_id,
-            value.display_id,
-            value.name,
-            value.connection_id,
-            value.destination_id,
-            value.build_state,
-            value.desired_state,
-            value.observed_state,
-            value.active_version_id,
-            value.draft_revision,
-            value.deleted_at,
-            value.last_activity_at,
-            value.model_dump_json(),
-        )
-
     def _save_task(self, connection: sqlite3.Connection, value: EIMTask) -> None:
         value.updated_at = utc_now()
+        fields = _TASK_COLUMNS[1:]
+        assignments = ", ".join(f"{name}=?" for name in fields)
+        params = [getattr(value, name) for name in fields]
         cursor = connection.execute(
-            """
-            UPDATE eim_tasks SET
-                display_id=?, name=?, connection_id=?, destination_id=?,
-                build_state=?, desired_state=?, observed_state=?, active_version_id=?,
-                draft_revision=?, deleted_at=?, last_activity_at=?, payload=?
-            WHERE task_id=?
-            """,
-            self._task_values(value)[1:] + (value.task_id,),
+            f"UPDATE eim_tasks SET {assignments}, payload=? WHERE task_id=?",
+            [*params, value.model_dump_json(), value.task_id],
         )
         if cursor.rowcount != 1:
             raise KeyError(f"EIM 任务不存在：{value.task_id}")
@@ -485,6 +497,17 @@ class EIMRepository:
             f"SELECT payload FROM eim_tasks {where} ORDER BY display_id DESC"
         )
         return [EIMTask.model_validate_json(row["payload"]) for row in rows]
+
+    @contextmanager
+    def _edit_task(self, task_id: str, *, require_stopped: bool = True) -> Iterator[EIMTask]:
+        """统一读改写边界，校验失败时不保存内存中已变更的部分字段。"""
+
+        with self._transaction() as connection:
+            task = self._required_task(connection, task_id)
+            if require_stopped:
+                ensure_editable(task)
+            yield task
+            self._save_task(connection, task)
 
     def update_task_draft(
         self,
@@ -518,22 +541,15 @@ class EIMRepository:
             task.build_state = BuildState.DRAFT
             self._save_task(connection, task)
             self._append_audit_row(
-                connection,
-                actor="user",
-                action="task.edit",
-                task_id=task_id,
-                result="success",
+                connection, action="task.edit", task_id=task_id,
                 details={"draft_revision": task.draft_revision},
             )
         return task
 
     def transition_build(self, task_id: str, target: BuildState) -> EIMTask:
-        with self._transaction() as connection:
-            task = self._required_task(connection, task_id)
-            ensure_editable(task)
+        with self._edit_task(task_id) as task:
             validate_build_transition(task.build_state, target)
             task.build_state = target
-            self._save_task(connection, task)
         return task
 
     def transition_observed(
@@ -543,22 +559,20 @@ class EIMRepository:
         *,
         desired: DesiredState | None = None,
     ) -> EIMTask:
-        with self._transaction() as connection:
-            task = self._required_task(connection, task_id)
+        with self._edit_task(task_id, require_stopped=False) as task:
             validate_observed_transition(task.observed_state, target)
             task.observed_state = target
             if desired is not None:
                 task.desired_state = desired
-            self._save_task(connection, task)
         return task
 
     def touch_task(self, task_id: str, timestamp: str | None = None) -> None:
-        with self._transaction() as connection:
-            task = self._required_task(connection, task_id)
+        with self._edit_task(task_id, require_stopped=False) as task:
             task.last_activity_at = timestamp or utc_now()
-            self._save_task(connection, task)
 
-    def copy_task(self, task_id: str, *, name: str | None = None) -> EIMTask:
+    def copy_task(
+        self, task_id: str, *, name: str | None = None, copy_samples: bool = False,
+    ) -> EIMTask:
         source = self.get_task(task_id)
         if source is None:
             raise KeyError(f"EIM 任务不存在：{task_id}")
@@ -571,7 +585,8 @@ class EIMRepository:
             destination_id=source.destination_id,
             event_types=list(source.event_types),
         )
-        return self.create_task(copied)
+        samples = self.list_samples(task_id) if copy_samples else ()
+        return self.create_task(copied, samples=({**row, "source": "copied"} for row in samples))
 
     def soft_delete_task(self, task_id: str) -> EIMTask:
         with self._transaction() as connection:
@@ -580,25 +595,16 @@ class EIMRepository:
             task.deleted_at = utc_now()
             task.desired_state = DesiredState.STOPPED
             self._save_task(connection, task)
-            self._append_audit_row(
-                connection,
-                actor="user",
-                action="task.soft_delete",
-                task_id=task_id,
-                result="success",
-                details={},
-            )
+            self._append_audit_row(connection, action="task.soft_delete", task_id=task_id, details={})
         return task
 
     def restore_task(self, task_id: str) -> EIMTask:
-        with self._transaction() as connection:
-            task = self._required_task(connection, task_id)
+        with self._edit_task(task_id, require_stopped=False) as task:
             if not task.deleted_at:
                 raise ValueError("EIM 任务不在回收站中")
             task.deleted_at = None
             task.desired_state = DesiredState.STOPPED
             task.observed_state = ObservedState.STOPPED
-            self._save_task(connection, task)
         return task
 
     def purge_task(self, task_id: str) -> None:
@@ -620,61 +626,10 @@ class EIMRepository:
     ) -> EIMTask:
         """版本写入、旧版本降级和 active 切换在同一事务完成。"""
 
-        with self._transaction() as connection:
-            task = self._required_task(connection, version.task_id)
-            ensure_editable(task)
-            if task.draft_revision != expected_draft_revision:
-                raise ValueError("任务草稿已被其他编辑覆盖")
-            if task.build_state not in {BuildState.VALIDATING, BuildState.READY}:
-                raise ValueError("任务尚未完成验证，不能发布版本")
-            connection.execute(
-                "UPDATE eim_task_versions SET status='superseded' WHERE task_id=? AND status='ready'",
-                (task.task_id,),
-            )
-            connection.execute(
-                """
-                INSERT INTO eim_task_versions(
-                    version_id, task_id, content_hash, status, created_at, payload
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    version.version_id,
-                    version.task_id,
-                    version.content_hash,
-                    version.status,
-                    version.created_at,
-                    version.model_dump_json(),
-                ),
-            )
-            for sample in staged_samples or []:
-                input_value = sample.get("input")
-                expected_value = sample.get("expected")
-                if not isinstance(input_value, dict) or not isinstance(expected_value, dict):
-                    raise ValueError("待发布 EIM 样例格式不合法")
-                connection.execute(
-                    "INSERT INTO eim_samples VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        new_ulid(),
-                        task.task_id,
-                        str(sample.get("source") or "ai")[:40],
-                        _json(redact_structure(input_value)),
-                        _json(redact_structure(expected_value)),
-                        utc_now(),
-                    ),
-                )
-            task.active_version_id = version.version_id
-            task.build_state = BuildState.READY
-            self._save_task(connection, task)
-            self._append_audit_row(
-                connection,
-                actor="builder",
-                action="version.publish",
-                task_id=task.task_id,
-                version_id=version.version_id,
-                result="success",
-                details={"content_hash": version.content_hash},
-            )
-        return task
+        return self._deploy_version(
+            version.task_id, version.version_id, expected_draft_revision,
+            version=version, samples=staged_samples or (),
+        )
 
     def activate_version(
         self,
@@ -685,36 +640,52 @@ class EIMRepository:
     ) -> EIMTask:
         """重新部署既有不可变版本，不复制版本或运行记录。"""
 
+        return self._deploy_version(task_id, version_id, expected_draft_revision)
+
+    def _deploy_version(
+        self,
+        task_id: str,
+        version_id: str,
+        expected_draft_revision: int,
+        *,
+        version: EIMTaskVersion | None = None,
+        samples: Iterable[dict[str, Any]] = (),
+    ) -> EIMTask:
         with self._transaction() as connection:
             task = self._required_task(connection, task_id)
             ensure_editable(task)
             if task.draft_revision != expected_draft_revision:
                 raise ValueError("任务草稿已被其他编辑覆盖")
-            row = connection.execute(
-                "SELECT version_id FROM eim_task_versions WHERE task_id=? AND version_id=?",
+            if version is not None:
+                if task.build_state not in {BuildState.VALIDATING, BuildState.READY}:
+                    raise ValueError("任务尚未完成验证，不能发布版本")
+            elif not connection.execute(
+                "SELECT 1 FROM eim_task_versions WHERE task_id=? AND version_id=?",
                 (task_id, version_id),
-            ).fetchone()
-            if row is None:
+            ).fetchone():
                 raise ValueError("待部署版本不属于当前任务")
             connection.execute(
                 "UPDATE eim_task_versions SET status='superseded' WHERE task_id=? AND status='ready'",
                 (task_id,),
             )
-            connection.execute(
-                "UPDATE eim_task_versions SET status='ready' WHERE version_id=?",
-                (version_id,),
-            )
+            if version is None:
+                connection.execute(
+                    "UPDATE eim_task_versions SET status='ready' WHERE version_id=?",
+                    (version_id,),
+                )
+            else:
+                self._insert_model(connection, version)
+                connection.executemany(_INSERT_SAMPLE, self._sample_rows(task_id, samples))
             task.active_version_id = version_id
             task.build_state = BuildState.READY
             self._save_task(connection, task)
             self._append_audit_row(
                 connection,
                 actor="builder",
-                action="version.activate",
+                action="version.publish" if version else "version.activate",
                 task_id=task_id,
                 version_id=version_id,
-                result="success",
-                details={},
+                details={"content_hash": version.content_hash} if version else {},
             )
         return task
 
@@ -750,6 +721,24 @@ class EIMRepository:
         version.status = row["status"]
         return version
 
+    @staticmethod
+    def _sample_values(task_id: str, source: str, event: dict, expected: dict) -> tuple:
+        return (
+            new_ulid(), task_id, source,
+            _json(redact_structure(event)), _json(redact_structure(expected)), utc_now(),
+        )
+
+    def _sample_rows(
+        self, task_id: str, samples: Iterable[dict[str, Any]],
+    ) -> Iterator[tuple]:
+        # 批量路径与手工录入使用相同的脱敏规则，每个样例仍拥有独立标识和时间戳。
+        for sample in samples:
+            event, expected = sample.get("input"), sample.get("expected")
+            if not isinstance(event, dict) or not isinstance(expected, dict):
+                raise ValueError("待发布 EIM 样例格式不合法")
+            source = str(sample.get("source") or "ai")[:40]
+            yield self._sample_values(task_id, source, event, expected)
+
     def add_sample(
         self,
         task_id: str,
@@ -758,21 +747,11 @@ class EIMRepository:
         *,
         source: str = "manual",
     ) -> str:
-        sample_id = new_ulid()
-        with self._write_lock, self._connect() as connection:
+        with self._writer() as connection:
             self._required_task(connection, task_id)
-            connection.execute(
-                "INSERT INTO eim_samples VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    sample_id,
-                    task_id,
-                    source,
-                    _json(redact_structure(input_value)),
-                    _json(redact_structure(expected_value)),
-                    utc_now(),
-                ),
-            )
-        return sample_id
+            values = self._sample_values(task_id, source, input_value, expected_value)
+            connection.execute(_INSERT_SAMPLE, values)
+        return values[0]
 
     def save_ai_configuration_health(
         self,
@@ -808,7 +787,7 @@ class EIMRepository:
     def start_ai_session(self, task_id: str, configuration_id: str) -> str:
         session_id = new_ulid()
         now = utc_now()
-        with self._write_lock, self._connect() as connection:
+        with self._writer() as connection:
             self._required_task(connection, task_id)
             connection.execute(
                 """
@@ -879,20 +858,11 @@ class EIMRepository:
 
     def list_samples(self, task_id: str) -> list[dict[str, Any]]:
         rows = self._rows(
-            "SELECT * FROM eim_samples WHERE task_id=? ORDER BY created_at",
+            "SELECT sample_id, task_id, source, input_json, expected_json, created_at "
+            "FROM eim_samples WHERE task_id=? ORDER BY created_at",
             (task_id,),
         )
-        return [
-            {
-                "sample_id": row["sample_id"],
-                "task_id": row["task_id"],
-                "source": row["source"],
-                "input": json.loads(row["input_json"]),
-                "expected": json.loads(row["expected_json"]),
-                "created_at": row["created_at"],
-            }
-            for row in rows
-        ]
+        return [_decode_row(row, "input", "expected") for row in rows]
 
     def start_run(self, task_id: str, version_id: str) -> str:
         run_id = new_ulid()
@@ -1006,41 +976,58 @@ class EIMRepository:
     def claim_events(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """原子领取待处理事件，供崩溃恢复和后台调度使用。"""
 
-        claimed: list[dict[str, Any]] = []
+        return self._claim_due(utc_now(), limit, deliveries=False)
+
+    def _claim_due(self, now: str, limit: int, *, deliveries: bool) -> list[dict[str, Any]]:
+        # 仅使用内部常量拼接两个队列的查询。排序在读取阶段确定，不能依赖 UPDATE 的返回顺序。
+        if deliveries:
+            table, key, order = "eim_delivery_outbox", "delivery_id", "created_at"
+            columns = "q.*"
+            due = "q.state IN ('pending', 'retry', 'commit_unknown')"
+            update = "state='delivering', updated_at=?"
+        else:
+            table, key, order = "eim_event_inbox", "inbox_id", "inbox_id"
+            columns = "q.inbox_id, q.task_id, q.event_id, q.payload_json, q.attempts"
+            due = "q.processing_state='received'"
+            update = "processing_state='processing'"
         with self._transaction() as connection:
             rows = connection.execute(
-                """
-                SELECT i.inbox_id, i.task_id, i.event_id, i.payload_json, i.attempts
-                FROM eim_event_inbox AS i
-                JOIN eim_tasks AS t ON t.task_id=i.task_id
-                WHERE i.processing_state='received'
-                  AND (i.next_retry_at IS NULL OR i.next_retry_at <= ?)
-                  AND t.deleted_at IS NULL
-                  AND t.desired_state='running'
+                f"""
+                SELECT {columns} FROM {table} AS q
+                JOIN eim_tasks AS t ON t.task_id=q.task_id
+                WHERE {due} AND (q.next_retry_at IS NULL OR q.next_retry_at <= ?)
+                  AND t.deleted_at IS NULL AND t.desired_state='running'
                   AND t.observed_state IN ('starting', 'running', 'reconnecting', 'degraded')
-                ORDER BY i.inbox_id LIMIT ?
+                ORDER BY q.{order} LIMIT ?
                 """,
-                (utc_now(), max(1, min(int(limit), 500))),
+                (now, max(1, min(int(limit), 500))),
             ).fetchall()
-            for row in rows:
-                cursor = connection.execute(
-                    """
-                    UPDATE eim_event_inbox SET processing_state='processing'
-                    WHERE inbox_id=? AND processing_state='received'
-                    """,
-                    (row["inbox_id"],),
+            if not rows:
+                return []
+            # BEGIN IMMEDIATE 已排除并发写入；一次更新至多 500 个主键。解析异常会回滚整批。
+            if not deliveries and rows[-1][key] - rows[0][key] == len(rows) - 1:
+                # 有序整数主键无间隙时才可整段领取；遇到暂停或延迟事件就只更新入选主键。
+                connection.execute(
+                    f"UPDATE {table} SET {update} WHERE {key} BETWEEN ? AND ?",
+                    (rows[0][key], rows[-1][key]),
                 )
-                if cursor.rowcount == 1:
-                    claimed.append(
-                        {
-                            "inbox_id": row["inbox_id"],
-                            "task_id": row["task_id"],
-                            "event_id": row["event_id"],
-                            "attempts": int(row["attempts"] or 0),
-                            "event": json.loads(row["payload_json"]),
-                        }
-                    )
-        return claimed
+            else:
+                params = [utc_now()] if deliveries else []
+                params.extend(row[key] for row in rows)
+                placeholders = ", ".join("?" for _ in rows)
+                connection.execute(f"UPDATE {table} SET {update} WHERE {key} IN ({placeholders})", params)
+            if deliveries:
+                return [dict(_decode_row(row, "payload"), previous_state=str(row["state"])) for row in rows]
+            return [
+                {
+                    "inbox_id": inbox_id,
+                    "task_id": task_id,
+                    "event_id": event_id,
+                    "attempts": int(attempts or 0),
+                    "event": json.loads(payload),
+                }
+                for inbox_id, task_id, event_id, payload, attempts in rows
+            ]
 
     def schedule_event_retry(
         self,
@@ -1138,7 +1125,7 @@ class EIMRepository:
         delivery_id = new_ulid()
         now = utc_now()
         with self._transaction() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO eim_delivery_outbox(
                     delivery_id, task_id, version_id, event_id, destination_id,
@@ -1160,6 +1147,8 @@ class EIMRepository:
                     now,
                 ),
             )
+            if cursor.rowcount == 1:
+                return delivery_id
             row = connection.execute(
                 "SELECT delivery_id FROM eim_delivery_outbox WHERE idempotency_key=?",
                 (idempotency_key,),
@@ -1177,7 +1166,7 @@ class EIMRepository:
             """,
             (timestamp, max(1, min(int(limit), 500))),
         )
-        return [self._delivery_view(row) for row in rows]
+        return [_decode_row(row, "payload") for row in rows]
 
     def claim_due_deliveries(
         self,
@@ -1187,42 +1176,7 @@ class EIMRepository:
     ) -> list[dict[str, Any]]:
         """在同一写事务中领取 outbox，避免多个后台循环重复写目标。"""
 
-        timestamp = now or utc_now()
-        claimed: list[dict[str, Any]] = []
-        with self._transaction() as connection:
-            rows = connection.execute(
-                """
-                SELECT o.* FROM eim_delivery_outbox AS o
-                JOIN eim_tasks AS t ON t.task_id=o.task_id
-                WHERE o.state IN ('pending', 'retry', 'commit_unknown')
-                  AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?)
-                  AND t.deleted_at IS NULL
-                  AND t.desired_state='running'
-                  AND t.observed_state IN ('starting', 'running', 'reconnecting', 'degraded')
-                ORDER BY o.created_at LIMIT ?
-                """,
-                (timestamp, max(1, min(int(limit), 500))),
-            ).fetchall()
-            for row in rows:
-                previous = str(row["state"])
-                cursor = connection.execute(
-                    """
-                    UPDATE eim_delivery_outbox SET state='delivering', updated_at=?
-                    WHERE delivery_id=? AND state=?
-                    """,
-                    (utc_now(), row["delivery_id"], previous),
-                )
-                if cursor.rowcount == 1:
-                    value = self._delivery_view(row)
-                    value["previous_state"] = previous
-                    claimed.append(value)
-        return claimed
-
-    @staticmethod
-    def _delivery_view(row: sqlite3.Row) -> dict[str, Any]:
-        value = dict(row)
-        value["payload"] = json.loads(value.pop("payload_json"))
-        return value
+        return self._claim_due(now or utc_now(), limit, deliveries=True)
 
     def update_delivery(
         self,
@@ -1297,7 +1251,7 @@ class EIMRepository:
             "ORDER BY updated_at DESC LIMIT ?",
             values,
         )
-        return [self._delivery_view(row) for row in rows]
+        return [_decode_row(row, "payload") for row in rows]
 
     def list_media_retention_events(self, task_id: str) -> list[dict[str, Any]]:
         """返回事件是否仍有未完成投递，供媒体保留策略选择 24 小时或 30 天。"""
@@ -1392,12 +1346,7 @@ class EIMRepository:
             f"SELECT * FROM eim_logs {where} ORDER BY log_id DESC LIMIT ?",
             values,
         )
-        result_rows: list[dict[str, Any]] = []
-        for row in rows:
-            value = dict(row)
-            value["details"] = json.loads(value.pop("details_json"))
-            result_rows.append(value)
-        return result_rows
+        return [_decode_row(row, "details") for row in rows]
 
     def append_audit(
         self,
@@ -1409,7 +1358,7 @@ class EIMRepository:
         version_id: str | None = None,
         details: dict[str, Any] | None = None,
     ) -> None:
-        with self._write_lock, self._connect() as connection:
+        with self._writer() as connection:
             self._append_audit_row(
                 connection,
                 actor=actor,
@@ -1424,9 +1373,9 @@ class EIMRepository:
     def _append_audit_row(
         connection: sqlite3.Connection,
         *,
-        actor: str,
+        actor: str = "user",
         action: str,
-        result: str,
+        result: str = "success",
         task_id: str | None,
         details: dict[str, Any],
         version_id: str | None = None,

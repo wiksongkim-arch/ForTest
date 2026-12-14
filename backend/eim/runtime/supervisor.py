@@ -153,20 +153,10 @@ class EIMSupervisor:
         if connection.connection_state is not ConnectionState.CONNECTED:
             raise ValueError("钉钉连接不可用，请先重新授权")
         adapter = destination_adapter(self.runtime, connection, destination)
-        schema = adapter.inspect_schema()
-        if destination.schema_snapshot.get("sheets") and "sheets" not in schema:
-            schema["sheets"] = destination.schema_snapshot["sheets"]
-        destination.schema_snapshot = schema
-        destination.checked_at = utc_now()
+        destination.update_schema(adapter.inspect_schema())
         self.repository.save_destination(destination)
         compiled = compile_dsl(version.dsl, target_fields=adapter.target_fields())
-        expected_action = {
-            "dingtalk_doc": "append",
-            "dingtalk_sheet": "append",
-            "dingtalk_aitable": "upsert",
-        }[str(destination.destination_type)]
-        if compiled.dsl.destination_action != expected_action:
-            raise ValueError(f"当前归档目标只允许 {expected_action} 动作")
+        destination.destination_type.validate_action(compiled.dsl.destination_action)
         return task
 
     def _consumer_loop(self, value: _ConsumerRuntime) -> None:
@@ -337,16 +327,17 @@ class EIMSupervisor:
             )
             if event is None:
                 return
-            inserted = self.repository.insert_event(task_id, event)
-            self.repository.append_log(
-                task_id=task_id,
-                event_id=event.event_id,
-                message_id=event.message_id,
-                stage="receive",
-                result="received" if inserted else "duplicate",
-                preview=event.text,
-                details={"event_type": str(event.event_type), "kind": str(event.message_kind)},
-            )
+            with self.repository.write_batch():
+                inserted = self.repository.insert_event(task_id, event)
+                self.repository.append_log(
+                    task_id=task_id,
+                    event_id=event.event_id,
+                    message_id=event.message_id,
+                    stage="receive",
+                    result="received" if inserted else "duplicate",
+                    preview=event.text,
+                    details={"event_type": str(event.event_type), "kind": str(event.message_kind)},
+                )
         except Exception as exc:
             self.repository.append_log(
                 task_id=task_id,

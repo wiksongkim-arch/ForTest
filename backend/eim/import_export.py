@@ -197,14 +197,18 @@ def export_task(
 def _sample_without_content(value: Any, *, key: str = "") -> Any:
     """保留样例结构和枚举，移除正文、个人名称、ID、链接及任意字符串输出。"""
 
-    sanitized = sanitize_payload(value)
+    # 整棵样例只清理一次凭证和容量限制，再按字段白名单移除内容。
+    return _mask_strings(sanitize_payload(value), key)
+
+
+def _mask_strings(sanitized: Any, key: str) -> Any:
     if isinstance(sanitized, dict):
         return {
-            str(item_key): _sample_without_content(item_value, key=str(item_key))
+            str(item_key): _mask_strings(item_value, str(item_key))
             for item_key, item_value in sanitized.items()
         }
     if isinstance(sanitized, list):
-        return [_sample_without_content(item, key=key) for item in sanitized]
+        return [_mask_strings(item, key) for item in sanitized]
     if isinstance(sanitized, str):
         return sanitized if key in _SAFE_SAMPLE_STRINGS else "<redacted>"
     return sanitized
@@ -263,7 +267,7 @@ def import_task(
         raise ValueError("EIM 导入包校验失败：manifest.json")
     dsl = EIMDSL.model_validate(_load_object(raw["dsl.json"], "DSL"))
     samples = _load_array(raw["samples.json"], "样例")
-    validated_samples: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+    validated_samples: list[dict[str, Any]] = []
     for sample in samples:
         if not isinstance(sample, dict):
             raise ValueError("EIM 样例格式不合法")
@@ -272,7 +276,7 @@ def import_task(
         if not isinstance(input_value, dict) or not isinstance(expected, dict):
             raise ValueError("EIM 样例必须是对象")
         validated_samples.append(
-            (input_value, expected, str(sample.get("source") or "imported")[:40])
+            {"input": input_value, "expected": expected, "source": str(sample.get("source") or "imported")[:40]}
         )
 
     if destination is None and destination_id:
@@ -287,7 +291,7 @@ def import_task(
         )
         destination.stable_ids.pop("event_key_field_id", None)
         dsl = _without_duplicate_event_key(
-            dsl, selected, (expected for _, expected, _ in validated_samples),
+            dsl, selected, (sample["expected"] for sample in validated_samples),
         )
         if selected and selected not in dsl.mappings:
             destination.stable_ids["event_key_field_id"] = selected
@@ -300,15 +304,7 @@ def import_task(
         destination_id=destination.destination_id,
         event_types=[EventType(item) for item in template.get("event_types", [])],
     )
-    repository.save_destination(destination)
-    task = repository.create_task(task)
-    try:
-        for input_value, expected, source in validated_samples:
-            repository.add_sample(task.task_id, input_value, expected, source=source)
-    except Exception:
-        repository.soft_delete_task(task.task_id)
-        repository.purge_task(task.task_id)
-        raise
+    repository.create_task(task, destination=destination, samples=validated_samples)
     return task, dsl
 
 

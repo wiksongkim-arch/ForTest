@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from backend.eim.builder.compiler import compile_dsl
+from backend.eim.builder.compiler import CompiledDSL, compile_dsl
 from backend.eim.models import CanonicalEvent, EIMDSL
 
 
@@ -17,8 +17,11 @@ def simulate(
 ) -> dict[str, Any]:
     """返回结构化证据，调用方可直接展示失败字段。"""
 
-    canonical = event if isinstance(event, CanonicalEvent) else CanonicalEvent.model_validate(event)
-    output = compile_dsl(dsl, target_fields=target_fields).execute(canonical)
+    sample = {"input": event, "expected": expected}
+    return run_samples(dsl, [sample], target_fields=target_fields)["results"][0]
+
+
+def _compare(output: dict | None, expected: dict | None) -> dict[str, Any]:
     differences: dict[str, dict[str, Any]] = {}
     if expected is not None:
         actual = output or {}
@@ -34,23 +37,23 @@ def simulate(
 
 
 def run_samples(
-    dsl: EIMDSL,
+    dsl: EIMDSL | CompiledDSL,
     samples: list[dict[str, Any]],
     *,
     target_fields: set[str] | None = None,
 ) -> dict[str, Any]:
-    results = [
-        simulate(
-            dsl,
-            sample["input"],
-            expected=sample.get("expected"),
-            target_fields=target_fields,
-        )
-        for sample in samples
-    ]
+    # 空样例仍直接返回。先校验首个事件，再编译一次，保留错误优先顺序和每条差异证据。
+    compiled = dsl if isinstance(dsl, CompiledDSL) else None
+    results = []
+    for sample in samples:
+        event = CanonicalEvent.model_validate(sample["input"])
+        if compiled is None:
+            compiled = compile_dsl(dsl, target_fields=target_fields)
+        results.append(_compare(compiled.execute(event), sample.get("expected")))
+    failed = sum(not item["passed"] for item in results)
     return {
-        "passed": all(item["passed"] for item in results),
+        "passed": not failed,
         "total": len(results),
-        "failed": sum(not item["passed"] for item in results),
+        "failed": failed,
         "results": results,
     }

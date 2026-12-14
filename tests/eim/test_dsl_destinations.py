@@ -454,3 +454,27 @@ def test_destination_url_rejects_non_dingtalk_and_credentials() -> None:
                 destination_type=DestinationType.DINGTALK_DOC,
                 url=url,
             )
+
+
+def test_sample_suite_compiles_once_and_keeps_each_difference(monkeypatch) -> None:
+    from backend.eim.builder import simulator
+
+    calls = []
+
+    def compile_once(dsl, *, target_fields):
+        calls.append(target_fields)
+        return compile_dsl(dsl, target_fields=target_fields)
+
+    monkeypatch.setattr(simulator, "compile_dsl", compile_once)
+    dsl = EIMDSL(mappings={"正文": "message.text"})
+    # 空集保留原语义，不会提前触发目标字段校验。
+    assert simulator.run_samples(dsl, [], target_fields=set())["passed"]
+    samples = [
+        {"input": _event(), "expected": {"正文": _event().text}},
+        {"input": _event().model_dump(mode="json"), "expected": {"正文": "错误期望"}},
+    ]
+    result = simulator.run_samples(dsl, samples, target_fields={"正文"})
+    assert calls == [{"正文"}]
+    assert not result["passed"] and result["failed"] == 1
+    assert result["results"][0]["passed"]
+    assert result["results"][1]["differences"]["正文"]["actual"] == _event().text

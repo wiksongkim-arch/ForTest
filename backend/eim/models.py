@@ -81,6 +81,16 @@ class DestinationType(StrEnum):
     DINGTALK_SHEET = "dingtalk_sheet"
     DINGTALK_AITABLE = "dingtalk_aitable"
 
+    @property
+    def action(self) -> str:
+        """创建、发布、运行和失败回退都使用同一套目标动作约束。"""
+
+        return "upsert" if self is DestinationType.DINGTALK_AITABLE else "append"
+
+    def validate_action(self, action: str) -> None:
+        if action != self.action:
+            raise ValueError(f"当前归档目标只允许 {self.action} 动作")
+
 
 class EventType(StrEnum):
     MESSAGE = "message"
@@ -141,6 +151,14 @@ class EIMDestination(StrictModel):
     checked_at: str | None = None
     created_at: str = Field(default_factory=utc_now)
     updated_at: str = Field(default_factory=utc_now)
+
+    def update_schema(self, schema: dict[str, Any]) -> None:
+        """复用同一条只读结构探测路径并保留电子表格工作表清单。"""
+
+        if self.schema_snapshot.get("sheets") and "sheets" not in schema:
+            schema["sheets"] = self.schema_snapshot["sheets"]
+        self.schema_snapshot = schema
+        self.checked_at = utc_now()
 
     @field_validator("url")
     @classmethod
@@ -368,42 +386,19 @@ _BUILD_TRANSITIONS: dict[BuildState, set[BuildState]] = {
     BuildState.FAILED: {BuildState.DRAFT, BuildState.BUILDING},
 }
 
+# 启动、重连、正常和降级都可停止或失败，但只有正常/降级能够进入重连。
+_STOP_OR_FAIL = {ObservedState.STOPPING, ObservedState.ERROR}
+_RUNNING_OR_DEGRADED = {ObservedState.RUNNING, ObservedState.DEGRADED}
+_RESTART = {ObservedState.STARTING, ObservedState.STOPPED}
 _OBSERVED_TRANSITIONS: dict[ObservedState, set[ObservedState]] = {
     ObservedState.STOPPED: {ObservedState.STARTING},
-    ObservedState.STARTING: {
-        ObservedState.RUNNING,
-        ObservedState.DEGRADED,
-        ObservedState.STOPPING,
-        ObservedState.ERROR,
-    },
-    ObservedState.RUNNING: {
-        ObservedState.RECONNECTING,
-        ObservedState.DEGRADED,
-        ObservedState.STOPPING,
-        ObservedState.ERROR,
-    },
-    ObservedState.RECONNECTING: {
-        ObservedState.RUNNING,
-        ObservedState.DEGRADED,
-        ObservedState.STOPPING,
-        ObservedState.ERROR,
-    },
-    ObservedState.DEGRADED: {
-        ObservedState.RECONNECTING,
-        ObservedState.RUNNING,
-        ObservedState.STOPPING,
-        ObservedState.ERROR,
-    },
-    ObservedState.STOPPING: {
-        ObservedState.STOPPED,
-        ObservedState.STOPPED_APP_EXIT,
-        ObservedState.ERROR,
-    },
-    ObservedState.ERROR: {ObservedState.STARTING, ObservedState.STOPPED},
-    ObservedState.STOPPED_APP_EXIT: {
-        ObservedState.STARTING,
-        ObservedState.STOPPED,
-    },
+    ObservedState.STARTING: _RUNNING_OR_DEGRADED | _STOP_OR_FAIL,
+    ObservedState.RECONNECTING: _RUNNING_OR_DEGRADED | _STOP_OR_FAIL,
+    ObservedState.RUNNING: {ObservedState.RECONNECTING, ObservedState.DEGRADED} | _STOP_OR_FAIL,
+    ObservedState.DEGRADED: {ObservedState.RECONNECTING, ObservedState.RUNNING} | _STOP_OR_FAIL,
+    ObservedState.STOPPING: {ObservedState.STOPPED, ObservedState.STOPPED_APP_EXIT, ObservedState.ERROR},
+    ObservedState.ERROR: _RESTART,
+    ObservedState.STOPPED_APP_EXIT: _RESTART,
 }
 
 

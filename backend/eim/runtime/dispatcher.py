@@ -53,7 +53,7 @@ class OutboxDispatcher:
                 # 远端结果未知或人工重试时先回读，避免已成功写入又被重复提交并误入死信。
                 existing = adapter.find_by_idempotency_key(key)
                 if existing:
-                    self._complete(delivery, existing, already_present=True)
+                    self._record(delivery, DeliveryState.COMPLETED, "幂等回读确认已归档", external_ref=existing)
                     return
             payload = dict(delivery["payload"])
             media_cache = {
@@ -73,67 +73,45 @@ class OutboxDispatcher:
                 media_cache=media_cache,
                 persist_media_cache=persist_media_cache,
             )
-            self._complete(
-                delivery,
-                result.external_ref,
-                already_present=result.already_present,
+            self._record(
+                delivery, DeliveryState.COMPLETED,
+                "幂等回读确认已归档" if result.already_present else "归档完成",
+                external_ref=result.external_ref,
             )
-        except ValueError as exc:
-            self._dead_letter(delivery, str(exc))
         except DWSRuntimeError as exc:
             attempts = int(delivery["attempts"]) + 1
             if retry_exhausted(attempts, str(delivery["created_at"])):
                 self._dead_letter(delivery, str(exc))
                 return
-            self.repository.update_delivery(
-                str(delivery["delivery_id"]),
-                DeliveryState.COMMIT_UNKNOWN,
-                last_error=str(exc),
-                next_retry_at=delivery_retry_at(attempts),
-            )
-            self.repository.append_log(
-                task_id=task.task_id,
-                event_id=str(delivery["event_id"]),
-                stage="delivery",
-                result="retry",
-                preview="目标写入状态未知，将先回读再重试",
-                details={"error": str(exc), "attempts": attempts},
+            self._record(
+                delivery, DeliveryState.COMMIT_UNKNOWN, "目标写入状态未知，将先回读再重试",
+                error=str(exc), attempts=attempts,
             )
         except Exception as exc:
             self._dead_letter(delivery, str(exc))
 
-    def _complete(
-        self,
-        delivery: dict[str, Any],
-        external_ref: str,
-        *,
-        already_present: bool,
-    ) -> None:
-        self.repository.update_delivery(
-            str(delivery["delivery_id"]),
-            DeliveryState.COMPLETED,
-            external_ref=external_ref,
-        )
-        self.repository.append_log(
-            task_id=str(delivery["task_id"]),
-            event_id=str(delivery["event_id"]),
-            stage="delivery",
-            result="completed",
-            external_ref=external_ref,
-            preview="归档完成" if not already_present else "幂等回读确认已归档",
-        )
-
     def _dead_letter(self, delivery: dict[str, Any], error: str) -> None:
-        self.repository.update_delivery(
-            str(delivery["delivery_id"]),
-            DeliveryState.DEAD_LETTER,
-            last_error=error,
-        )
-        self.repository.append_log(
-            task_id=str(delivery["task_id"]),
-            event_id=str(delivery["event_id"]),
-            stage="delivery",
-            result="dead_letter",
-            preview="归档失败，已进入死信",
-            details={"error": error},
-        )
+        self._record(delivery, DeliveryState.DEAD_LETTER, "归档失败，已进入死信", error=error)
+
+    def _record(
+        self, delivery: dict[str, Any], state: DeliveryState, preview: str, *,
+        external_ref: str | None = None, error: str | None = None, attempts: int | None = None,
+    ) -> None:
+        # 远端返回后才开启本地事务，重试仍保留 commit_unknown，下一次先回读确认。
+        details: dict[str, Any] = {"error": error} if error is not None else {}
+        if attempts is not None:
+            details["attempts"] = attempts
+        with self.repository.write_batch():
+            self.repository.update_delivery(
+                str(delivery["delivery_id"]), state, external_ref=external_ref, last_error=error,
+                next_retry_at=delivery_retry_at(attempts) if attempts is not None else None,
+            )
+            self.repository.append_log(
+                task_id=str(delivery["task_id"]),
+                event_id=str(delivery["event_id"]),
+                stage="delivery",
+                result="retry" if attempts is not None else str(state),
+                external_ref=external_ref,
+                preview=preview,
+                details=details,
+            )

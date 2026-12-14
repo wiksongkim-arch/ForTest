@@ -48,16 +48,21 @@ class CompiledDSL:
 
         if event.event_type not in self.dsl.triggers:
             return False
-        context = _event_context(event)
+        return not self.dsl.filters or self._matches_filters(_event_context(event))
+
+    def _matches_filters(self, context: dict[str, Any]) -> bool:
         return all(
             _matches(rule, _get(context, rule.field), pattern)
             for rule, pattern in zip(self.dsl.filters, self.regexes, strict=True)
         )
 
     def execute(self, event: CanonicalEvent) -> dict[str, Any] | None:
-        if not self.matches(event):
+        if event.event_type not in self.dsl.triggers:
             return None
+        # 媒体下载后事件内容可能变化，重新过滤，但同一次执行只构造一份上下文。
         context = _event_context(event)
+        if self.dsl.filters and not self._matches_filters(context):
+            return None
         extracted: dict[str, Any] = {}
         context["extracted"] = extracted
         for extractor, pattern in zip(

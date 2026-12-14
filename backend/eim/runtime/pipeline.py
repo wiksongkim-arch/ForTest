@@ -9,7 +9,7 @@ from typing import Any
 from backend.eim.builder.compiler import compile_dsl
 from backend.eim.ai_runtime import AIRetryEvent, AISkipEvent
 from backend.eim.destinations.dingtalk import destination_adapter
-from backend.eim.models import CanonicalEvent, ContextPolicy, MediaAsset
+from backend.eim.models import CanonicalEvent, ContextPolicy, EIMDestination, MediaAsset
 from backend.eim.repository import EIMRepository
 from backend.eim.runtime.media import MediaManager
 
@@ -50,23 +50,9 @@ class EIMPipeline:
             adapter = destination_adapter(self.runtime, connection, destination)
             compiled = compile_dsl(version.dsl, target_fields=adapter.target_fields())
             failure_policy = compiled.dsl.failure_policy
-            expected_action = {
-                "dingtalk_doc": "append",
-                "dingtalk_sheet": "append",
-                "dingtalk_aitable": "upsert",
-            }[str(destination.destination_type)]
-            if compiled.dsl.destination_action != expected_action:
-                raise ValueError(f"当前归档目标只允许 {expected_action} 动作")
+            destination.destination_type.validate_action(compiled.dsl.destination_action)
             if not compiled.matches(event):
-                self.repository.append_log(
-                    task_id=task_id,
-                    event_id=event.event_id,
-                    message_id=event.message_id,
-                    stage="filter",
-                    result="skipped",
-                    preview="事件未匹配规则",
-                )
-                self.repository.set_event_state(task_id, event.event_id, "completed")
+                self._finish(task_id, event, "filter", "skipped", "事件未匹配规则")
                 return
             event = self._with_related_media(task_id, event, compiled.dsl.context)
             if event is None:
@@ -80,15 +66,7 @@ class EIMPipeline:
                 )
             values = compiled.execute(event)
             if values is None:
-                self.repository.append_log(
-                    task_id=task_id,
-                    event_id=event.event_id,
-                    message_id=event.message_id,
-                    stage="filter",
-                    result="skipped",
-                    preview="事件未匹配规则",
-                )
-                self.repository.set_event_state(task_id, event.event_id, "completed")
+                self._finish(task_id, event, "filter", "skipped", "事件未匹配规则")
                 return
             values = adapter.prepare_values(values, compiled.dsl.mappings, event)
             for target, source in compiled.dsl.mappings.items():
@@ -111,64 +89,42 @@ class EIMPipeline:
                 if self.ai_processor is None:
                     raise ValueError("任务包含 AI 增强步骤，但运行模型不可用")
                 values = self.ai_processor(compiled.dsl.ai_steps, values, event, task_id)
-            delivery_id = self.repository.enqueue_delivery(
-                task_id=task_id,
-                version_id=version.version_id,
-                event_id=event.event_id,
-                destination_id=destination.destination_id,
-                action_name=compiled.dsl.destination_action,
-                payload={"values": values},
-            )
-            self.repository.set_event_state(task_id, event.event_id, "completed")
-            self.repository.touch_task(task_id, event.occurred_at)
-            self.repository.append_log(
-                task_id=task_id,
-                event_id=event.event_id,
-                message_id=event.message_id,
-                stage="mapping",
-                result="queued",
-                external_ref=delivery_id,
-                preview=event.text,
-                details={"targets": sorted(values)},
-            )
+            self._queue(task_id, version.version_id, destination, event, values)
         except AISkipEvent as exc:
-            self.repository.set_event_state(task_id, event.event_id, "completed")
-            self.repository.append_log(
-                task_id=task_id,
-                event_id=event.event_id,
-                message_id=event.message_id,
-                stage="ai_runtime",
-                result="skipped",
-                preview=str(exc),
-            )
+            self._finish(task_id, event, "ai_runtime", "skipped", str(exc))
         except AIRetryEvent as exc:
             self._retry_event(task_id, event, str(exc))
         except Exception as exc:
-            if failure_policy == "skip":
-                self.repository.set_event_state(task_id, event.event_id, "completed")
-                result = "skipped"
-            elif failure_policy == "retry":
+            if failure_policy == "retry":
                 self._retry_event(task_id, event, str(exc))
                 return
-            elif failure_policy == "archive_raw":
+            if failure_policy == "archive_raw":
                 try:
                     self._archive_raw(task_id, event)
                     return
                 except Exception as archive_exc:
                     exc = archive_exc
-                    self.repository.set_event_state(task_id, event.event_id, "dead_letter")
-                    result = "dead_letter"
-            else:
-                self.repository.set_event_state(task_id, event.event_id, "dead_letter")
-                result = "dead_letter"
+            result = "skipped" if failure_policy == "skip" else "dead_letter"
+            self._finish(
+                task_id, event, "pipeline", result, event.text,
+                details={"error": str(exc), "failure_policy": failure_policy},
+            )
+
+    def _finish(
+        self, task_id: str, event: CanonicalEvent, stage: str, result: str, preview: str,
+        *, details: dict[str, Any] | None = None,
+    ) -> None:
+        state = "dead_letter" if result == "dead_letter" else "completed"
+        with self.repository.write_batch():
+            self.repository.set_event_state(task_id, event.event_id, state)
             self.repository.append_log(
                 task_id=task_id,
                 event_id=event.event_id,
                 message_id=event.message_id,
-                stage="pipeline",
+                stage=stage,
                 result=result,
-                preview=event.text,
-                details={"error": str(exc), "failure_policy": failure_policy},
+                preview=preview,
+                details=details,
             )
 
     def _with_related_media(
@@ -233,16 +189,17 @@ class EIMPipeline:
         return event.model_copy(update={"media_assets": assets})
 
     def _retry_event(self, task_id: str, event: CanonicalEvent, error: str) -> None:
-        state = self.repository.schedule_event_retry(task_id, event.event_id, error)
-        self.repository.append_log(
-            task_id=task_id,
-            event_id=event.event_id,
-            message_id=event.message_id,
-            stage="pipeline",
-            result="dead_letter" if state == "dead_letter" else "retry",
-            preview="事件处理超过重试预算" if state == "dead_letter" else "事件处理将在退避后重试",
-            details={"error": error},
-        )
+        with self.repository.write_batch():
+            state = self.repository.schedule_event_retry(task_id, event.event_id, error)
+            self.repository.append_log(
+                task_id=task_id,
+                event_id=event.event_id,
+                message_id=event.message_id,
+                stage="pipeline",
+                result="dead_letter" if state == "dead_letter" else "retry",
+                preview="事件处理超过重试预算" if state == "dead_letter" else "事件处理将在退避后重试",
+                details={"error": error},
+            )
 
     def _archive_raw(self, task_id: str, event: CanonicalEvent) -> None:
         """按目标可信结构生成最小原文投递，DSL 仍不能选择任意写入位置。"""
@@ -278,24 +235,35 @@ class EIMPipeline:
             if not event_field or not content_field:
                 raise ValueError("归档目标缺少事件 ID 或正文可写字段")
             values = {event_field: event.event_id, content_field: event.text}
-        delivery_id = self.repository.enqueue_delivery(
-            task_id=task_id,
-            version_id=str(task.active_version_id),
-            event_id=event.event_id,
-            destination_id=destination.destination_id,
-            action_name="append" if str(destination.destination_type) != "dingtalk_aitable" else "upsert",
-            payload={"values": values},
-        )
-        self.repository.set_event_state(task_id, event.event_id, "completed")
-        self.repository.append_log(
-            task_id=task_id,
-            event_id=event.event_id,
-            message_id=event.message_id,
-            stage="pipeline",
-            result="archive_raw",
-            external_ref=delivery_id,
-            preview="已按失败策略排队归档原文",
-        )
+        self._queue(task_id, task.active_version_id, destination, event, values, raw=True)
+
+    def _queue(
+        self, task_id: str, version_id: str, destination: EIMDestination,
+        event: CanonicalEvent, values: dict[str, Any], *, raw: bool = False,
+    ) -> None:
+        # 正常映射和失败回退共用幂等键、出箱与完成标记，崩溃时不留下半完成的事件。
+        with self.repository.write_batch():
+            delivery_id = self.repository.enqueue_delivery(
+                task_id=task_id,
+                version_id=version_id,
+                event_id=event.event_id,
+                destination_id=destination.destination_id,
+                action_name=destination.destination_type.action,
+                payload={"values": values},
+            )
+            self.repository.set_event_state(task_id, event.event_id, "completed")
+            if not raw:
+                self.repository.touch_task(task_id, event.occurred_at)
+            self.repository.append_log(
+                task_id=task_id,
+                event_id=event.event_id,
+                message_id=event.message_id,
+                stage="pipeline" if raw else "mapping",
+                result="archive_raw" if raw else "queued",
+                external_ref=delivery_id,
+                preview="已按失败策略排队归档原文" if raw else event.text,
+                details=None if raw else {"targets": sorted(values)},
+            )
 
     def process_once(self, *, limit: int = 50) -> int:
         claimed = self.repository.claim_events(limit=limit)
