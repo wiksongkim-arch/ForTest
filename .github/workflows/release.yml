@@ -6,7 +6,7 @@ on:
       tag:
         description: Existing annotated tag (v… or fast-v…)
         required: true
-        default: fast-v0.2.19.261214002
+        default: fast-v0.2.20.261214003
         type: string
 
 # 发布流程仅在发布步骤使用 GitHub 短期令牌，不保存长期凭据。
@@ -165,9 +165,10 @@ jobs:
 
           ## Highlights
 
-          - Connect DingTalk Docs and Sheets from the MCP Market with URL or JSON configuration and read-only checks.
-          - Restore EIM event ID bindings across devices, including legacy field names with spaces.
-          - Refresh cloud model choices with your provider credentials. Saved model selections stay under your control.
+          - Refresh deployment and generation lists without copying every historical log. Full details remain available.
+          - Skip unchanged files in the idle deployment scheduler and detect task updates from other instances.
+          - Retrieve recent EIM logs on demand and import sample batches in a single transaction.
+          - Reuse unchanged model configuration data while checking current credentials.
           - $channelNote
 
           ## Assets
