@@ -691,7 +691,7 @@ class EIMConnectionPage(BasePage):
         self.content.addWidget(connection_frame)
 
         settings_frame, settings_layout = card(tr("运行设置"))
-        self.restore_checkbox = ThemedCheckBox(tr("启动 ForTest 时恢复此前处于运行意图的 EIM 任务"))
+        self.restore_checkbox = ThemedCheckBox(tr("启动 ForTest-Fast 时恢复此前处于运行意图的 EIM 任务"))
         self.retention_spin = ManualSpinBox()
         self.retention_spin.setRange(1, 365)
         self.retention_spin.setSuffix(tr(" 天"))

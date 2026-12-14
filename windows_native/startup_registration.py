@@ -1,4 +1,4 @@
-"""ForTest Windows 当前用户开机启动注册管理。
+"""ForTest-Fast Windows 当前用户开机启动注册管理。
 
 该模块只操作当前用户的 ``Run`` 注册表项，不需要管理员权限。注册表接口可以
 注入，因此单元测试和非 Windows 环境无需访问真实注册表。
@@ -13,7 +13,7 @@ from typing import Any
 
 
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VALUE_NAME = "ForTest"
+VALUE_NAME = "ForTest-Fast"
 AUTOSTART_ARGUMENT = "--autostart"
 
 
@@ -54,7 +54,7 @@ def build_startup_command(
 
 
 class StartupRegistration:
-    """管理 ForTest 在当前用户登录后的自动启动状态。"""
+    """管理 ForTest-Fast 在当前用户登录后的自动启动状态。"""
 
     def __init__(
         self,
@@ -87,7 +87,7 @@ class StartupRegistration:
             if _is_missing_registry_value(exc):
                 return False
             raise StartupRegistrationError(
-                f"读取 ForTest Windows 开机启动项失败：{exc}"
+                f"读取 ForTest-Fast Windows 开机启动项失败：{exc}"
             ) from exc
 
         # 仅把本模块写入的字符串命令视为有效，避免旧安装路径造成“已开启”假象。
@@ -103,7 +103,7 @@ class StartupRegistration:
         return False
 
     def _enable(self) -> None:
-        """创建或更新 HKCU 下的 ForTest 启动值。"""
+        """创建或更新 HKCU 下的 ForTest-Fast 启动值。"""
 
         registry = self._registry_api()
         try:
@@ -123,11 +123,11 @@ class StartupRegistration:
                 )
         except OSError as exc:
             raise StartupRegistrationError(
-                f"启用 ForTest Windows 开机启动失败：{exc}"
+                f"启用 ForTest-Fast Windows 开机启动失败：{exc}"
             ) from exc
 
     def _disable(self) -> None:
-        """删除 HKCU 下的 ForTest 启动值；值不存在时保持幂等。"""
+        """删除 HKCU 下的 ForTest-Fast 启动值；值不存在时保持幂等。"""
 
         registry = self._registry_api()
         try:
@@ -142,7 +142,7 @@ class StartupRegistration:
             if _is_missing_registry_value(exc):
                 return
             raise StartupRegistrationError(
-                f"关闭 ForTest Windows 开机启动失败：{exc}"
+                f"关闭 ForTest-Fast Windows 开机启动失败：{exc}"
             ) from exc
 
     def _registry_api(self) -> Any:
@@ -170,7 +170,7 @@ def is_enabled(
     registry_module: Any | None = None,
     executable_path: Path | None = None,
 ) -> bool:
-    """便捷读取 ForTest 当前用户开机启动状态。"""
+    """便捷读取 ForTest-Fast 当前用户开机启动状态。"""
 
     return StartupRegistration(
         executable_path=executable_path,
@@ -184,7 +184,7 @@ def set_enabled(
     registry_module: Any | None = None,
     executable_path: Path | None = None,
 ) -> bool:
-    """便捷设置 ForTest 当前用户开机启动状态。"""
+    """便捷设置 ForTest-Fast 当前用户开机启动状态。"""
 
     return StartupRegistration(
         executable_path=executable_path,

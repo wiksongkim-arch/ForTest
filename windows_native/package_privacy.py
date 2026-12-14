@@ -1,4 +1,4 @@
-"""ForTest 构建前后隐私与业务配置泄露门禁。"""
+"""ForTest-Fast 构建前后隐私与业务配置泄露门禁。"""
 
 from __future__ import annotations
 
@@ -354,7 +354,7 @@ def audit_source(project_root: Path) -> list[Finding]:
         installer = installer_path.read_text(encoding="utf-8")
     except OSError:
         installer = ""
-    expected_source = 'Source: "dist\\ForTest\\*"'
+    expected_source = 'Source: "dist\\ForTest-Fast\\*"'
     if expected_source not in installer or "data\\*" in installer.lower():
         findings.append(
             Finding(
@@ -474,6 +474,8 @@ def _archive_findings(
             )
         ], module_count
     try:
+        # 业务候选在常量比对中本就排除。归档只筛选一次，原始文件扫描仍使用完整清单。
+        candidates = [item for item in candidates if item.kind != "business"]
         archive = CArchiveReader(os.fspath(executable))
         for name, metadata in archive.toc.items():
             typecode = metadata[-1]
@@ -644,7 +646,7 @@ def _write_report(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="ForTest 安装包隐私门禁")
+    parser = argparse.ArgumentParser(description="ForTest-Fast 安装包隐私门禁")
     parser.add_argument("phase", choices=("source", "artifact"))
     parser.add_argument("--project-root", type=Path, required=True)
     parser.add_argument("--artifact-root", type=Path)

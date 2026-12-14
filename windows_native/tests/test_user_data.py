@@ -9,57 +9,53 @@ import pytest
 from windows_native.desktop_preferences import DesktopPreferences
 from windows_native.paths import (
     app_data_root,
-    legacy_app_data_root,
-    migrate_legacy_user_data,
-    older_brand_app_data_root,
-    previous_app_data_root,
+    prepare_runtime,
     remove_user_data,
 )
 from windows_native.update_service import UpdateService
 from windows_native import main as native_main
 
 
-def test_legacy_data_migrates_without_deleting_source(monkeypatch, tmp_path: Path):
+@pytest.fixture
+def fast_profile(monkeypatch, tmp_path):
+    """测试时将两版目录和工作目录限制在临时空间。"""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    legacy = legacy_app_data_root()
-    (legacy / "data").mkdir(parents=True)
-    (legacy / "data" / "settings.json").write_text('{"schema_version": 2}', encoding="utf-8")
-    (legacy / "prd-to-case-native.lock").write_text("stale", encoding="utf-8")
-
-    target = migrate_legacy_user_data()
-
-    assert target == app_data_root()
-    assert (target / "data" / "settings.json").exists()
-    assert (target / "data" / ".legacy-migration-complete").exists()
-    assert not (target / "prd-to-case-native.lock").exists()
-    assert (legacy / "data" / "settings.json").exists()
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.delenv("FORTEST_FAST_USER_DATA_DIR", raising=False)
+    monkeypatch.setenv("FORTEST_USER_DATA_DIR", str(tmp_path / "other"))
+    return tmp_path
 
 
-def test_previous_brand_data_takes_priority_over_older_legacy_data(
-    monkeypatch,
-    tmp_path: Path,
-):
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    previous = previous_app_data_root()
-    older_brand = older_brand_app_data_root()
-    legacy = legacy_app_data_root()
-    (previous / "data").mkdir(parents=True)
-    (older_brand / "data").mkdir(parents=True)
-    (legacy / "data").mkdir(parents=True)
-    (previous / "data" / "settings.json").write_text("previous", encoding="utf-8")
-    (older_brand / "data" / "settings.json").write_text(
-        "older-brand",
-        encoding="utf-8",
-    )
-    (legacy / "data" / "settings.json").write_text("legacy", encoding="utf-8")
+@pytest.mark.parametrize("folder", ["ForTest/UserData", "QAQ/UserData", "ForTester/UserData", "PRDtoCASE"])
+def test_fast_neither_migrates_nor_deletes_other_profiles(fast_profile, folder):
+    other = fast_profile / folder / "data" / "settings.json"
+    other.parent.mkdir(parents=True)
+    other.write_text('{"ai":{"configurations":[{"id":"other"}]}}', encoding="utf-8")
+    root = prepare_runtime()
+    assert root == fast_profile / "ForTest-Fast" / "UserData"
+    assert not (root / "data" / "settings.json").exists()
+    assert "ai_config:other:api_key" not in native_main._user_secret_names()
+    remove_user_data()
+    assert not root.exists()
+    assert other.is_file()
 
-    target = migrate_legacy_user_data()
 
-    assert (target / "data" / "settings.json").read_text(encoding="utf-8") == "previous"
-    marker = (target / "data" / ".legacy-migration-complete").read_text(
-        encoding="utf-8"
-    )
-    assert "QAQ" in marker
+def test_fast_rejects_removal_of_redirected_directory(monkeypatch, fast_profile):
+    other = fast_profile / "ForTest" / "UserData"
+    other.mkdir(parents=True)
+    monkeypatch.setenv("FORTEST_FAST_USER_DATA_DIR", str(other))
+    with pytest.raises(RuntimeError, match="安全校验"):
+        remove_user_data()
+    assert other.is_dir()
+    assert native_main._delete_all_user_data() == 1
+
+
+def test_fast_uses_separate_credentials_and_run_key():
+    from backend.settings.secrets import SERVICE_NAME
+    from windows_native.startup_registration import VALUE_NAME
+
+    assert SERVICE_NAME == VALUE_NAME == "ForTest-Fast"
 
 
 def test_preferences_cover_language_guide_profile_and_update_foundation(tmp_path: Path):
@@ -97,43 +93,11 @@ def test_preferences_cover_language_guide_profile_and_update_foundation(tmp_path
         )
 
 
-def test_explicit_user_data_removal_deletes_all_brand_roots(monkeypatch, tmp_path: Path):
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    new_root = app_data_root()
-    previous_root = previous_app_data_root()
-    older_brand_root = older_brand_app_data_root()
-    old_root = legacy_app_data_root()
-    (new_root / "data").mkdir(parents=True)
-    (previous_root / "data").mkdir(parents=True)
-    (older_brand_root / "data").mkdir(parents=True)
-    (old_root / "data").mkdir(parents=True)
-
-    remove_user_data()
-
-    assert not new_root.exists()
-    assert not previous_root.exists()
-    assert not older_brand_root.exists()
-    assert not old_root.exists()
-
-
-def test_full_cleanup_enumerates_dynamic_ai_secret_names(monkeypatch, tmp_path: Path):
-    roots = [tmp_path / name for name in ("current", "previous", "older", "legacy")]
-    settings = roots[0] / "data" / "settings.json"
+def test_full_cleanup_enumerates_dynamic_ai_secret_names(fast_profile):
+    settings = app_data_root() / "data" / "settings.json"
     settings.parent.mkdir(parents=True)
     settings.write_text(
         '{"ai":{"configurations":[{"id":"custom-provider"}]}}',
         encoding="utf-8",
     )
-    for name, root in zip(
-        (
-            "app_data_root",
-            "previous_app_data_root",
-            "older_brand_app_data_root",
-            "legacy_app_data_root",
-        ),
-        roots,
-        strict=True,
-    ):
-        monkeypatch.setattr(native_main, name, lambda root=root: root)
-
     assert "ai_config:custom-provider:api_key" in native_main._user_secret_names()

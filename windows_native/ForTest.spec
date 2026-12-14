@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""ForTest 纯原生 Windows x64 单目录构建定义。"""
+"""ForTest-Fast 纯原生 Windows x64 单目录构建定义。"""
 
 from pathlib import Path
 
@@ -92,7 +92,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="ForTest",
+    name="ForTest-Fast",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -115,5 +115,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="ForTest",
+    name="ForTest-Fast",
 )

@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 
-USER_DATA_ROOT_ENV = "FORTEST_USER_DATA_DIR"
+USER_DATA_ROOT_ENV = "FORTEST_FAST_USER_DATA_DIR"
 
 
 def user_data_root(
@@ -37,7 +37,7 @@ def user_data_root(
             if xdg_data_home
             else Path.home() / ".local" / "share"
         )
-    return base / "ForTest" / "UserData"
+    return base / "ForTest-Fast" / "UserData"
 
 
 def settings_file_path(

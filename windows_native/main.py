@@ -1,4 +1,4 @@
-"""ForTest 纯原生 Windows 桌面端入口。"""
+"""ForTest-Fast 纯原生 Windows 桌面端入口。"""
 
 from __future__ import annotations
 
@@ -13,10 +13,8 @@ from tempfile import TemporaryDirectory
 
 from windows_native.paths import (
     app_data_root,
-    legacy_app_data_root,
-    older_brand_app_data_root,
+    checked_profile,
     prepare_runtime,
-    previous_app_data_root,
     project_root,
     remove_user_data,
 )
@@ -57,27 +55,17 @@ def _user_secret_names() -> set[str]:
         "codex_api_key",
         "jenkins_api_token",
     }
-    for root in (
-        app_data_root(),
-        previous_app_data_root(),
-        older_brand_app_data_root(),
-        legacy_app_data_root(),
-    ):
-        try:
-            payload = json.loads(
-                (root / "data" / "settings.json").read_text(encoding="utf-8")
-            )
-            configurations = (payload.get("ai") or {}).get("configurations") or []
-            for item in configurations:
-                configuration_id = (
-                    str(item.get("id") or "").strip()
-                    if isinstance(item, dict)
-                    else ""
-                )
-                if configuration_id:
-                    names.add(ai_configuration_secret_name(configuration_id))
-        except (OSError, TypeError, ValueError, json.JSONDecodeError):
-            continue
+    try:
+        payload = json.loads(
+            (app_data_root() / "data" / "settings.json").read_text(encoding="utf-8")
+        )
+        for item in (payload.get("ai") or {}).get("configurations") or []:
+            key = str(item.get("id") or "").strip() if isinstance(item, dict) else ""
+            if key:
+                names.add(ai_configuration_secret_name(key))
+    except (OSError, TypeError, ValueError, AttributeError):
+        # 文件缺失或损坏时，调用方仍会枚举当前产品的动态密钥。
+        pass
     return names
 
 
@@ -87,6 +75,7 @@ def _delete_all_user_data() -> int:
     try:
         from backend.settings.secrets import KeyringSecretStore
 
+        checked_profile()
         secrets = KeyringSecretStore()
         names = _user_secret_names()
         # 配置文件损坏或已缺失时，仍从本产品凭据命名空间清理孤立动态密钥。
@@ -111,7 +100,7 @@ def _run_backup_smoke_test() -> int:
         from services.dingtalk_output import DingTalkOutputWriter
         from openpyxl import load_workbook
 
-        with TemporaryDirectory(prefix="ForTest-backup-smoke-") as folder:
+        with TemporaryDirectory(prefix="ForTest-Fast-backup-smoke-") as folder:
             root = Path(folder)
             writer = DingTalkOutputWriter(
                 object(),
@@ -164,7 +153,7 @@ FULL_STARTUP_SMOKE = "--full-startup-smoke" in sys.argv
 AUTOSTART = "--autostart" in sys.argv
 DIAGNOSTIC_TEST = SMOKE_TEST or FULL_STARTUP_SMOKE
 _DIAGNOSTICS_RUNTIME = (
-    TemporaryDirectory(prefix="ForTest-smoke-") if DIAGNOSTIC_TEST else None
+    TemporaryDirectory(prefix="ForTest-Fast-smoke-") if DIAGNOSTIC_TEST else None
 )
 
 # 在加载任何业务模块前完成运行目录和子进程策略初始化。
@@ -219,12 +208,6 @@ def main() -> int:
         if not DIAGNOSTIC_TEST:
             instance = SingleInstance()
             acquired = instance.acquire()
-            if not acquired:
-                # 覆盖升级时，旧安装版主进程可能仍持有兼容锁；只清理精确旧路径。
-                from windows_native.legacy_cleanup import cleanup_previous_native_application
-
-                if cleanup_previous_native_application():
-                    acquired = instance.acquire()
             if not acquired:
                 show_duplicate_instance_message()
                 return 0
@@ -319,18 +302,6 @@ def main() -> int:
 
             return TaskManager(service, DATA_ROOT, preferences)
 
-        def cleanup_legacy() -> None:
-            """清理旧 WebView 进程；失败不影响当前原生客户端启动。"""
-
-            try:
-                from windows_native.legacy_cleanup import (
-                    cleanup_legacy_desktop_processes,
-                )
-
-                cleanup_legacy_desktop_processes()
-            except Exception:
-                return
-
         if SMOKE_TEST:
             splash.set_stage(tr("正在检查运行环境…"), 44)
             task_manager = create_task_manager()
@@ -340,7 +311,6 @@ def main() -> int:
                 service,
                 deployment_service,
                 create_task_manager,
-                cleanup=cleanup_legacy,
             )
             if not wait_for_startup(
                 loader,

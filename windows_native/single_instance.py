@@ -1,4 +1,4 @@
-"""ForTest 轻量级单实例锁。
+"""ForTest-Fast 轻量级单实例锁。
 
 该模块刻意不导入主窗口和业务页面，确保重复实例检查不会拖慢启动页首帧。
 """
@@ -18,8 +18,8 @@ class SingleInstance:
     """使用可自动清理的锁文件阻止重复实例，不创建服务端口。"""
 
     def __init__(self, lock_path: Path | None = None):
-        # 保留旧锁名可阻止升级过程中同时启动两个品牌版本。
-        path = lock_path or app_data_root() / "prd-to-case-native.lock"
+        # Fast 独立互斥，允许与常规版同时运行。
+        path = lock_path or app_data_root() / "fortest-fast.lock"
         self.lock = QLockFile(str(path))
         self._acquired = False
         # 禁止仅因运行时间较长而抢占仍存活的实例；进程已退出或锁文件损坏时，
@@ -52,6 +52,6 @@ def show_duplicate_instance_message() -> None:
 
     QMessageBox.information(
         None,
-        tr("ForTest 已在运行"),
+        tr("ForTest-Fast 已在运行"),
         tr("程序已经启动，请切换到现有窗口。关闭现有窗口后即可重新启动。"),
     )

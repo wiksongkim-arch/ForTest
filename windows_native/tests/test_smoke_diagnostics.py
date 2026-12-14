@@ -37,7 +37,7 @@ def test_local_backup_smoke_isolated_from_user_data(tmp_path):
     assert result.returncode == 0, result.stderr
     payload = json.loads(diagnostics.read_text(encoding="utf-8"))
     assert payload == {"success": True, "error_type": None}
-    assert not (local_app_data / "ForTest" / "UserData").exists()
+    assert not (local_app_data / "ForTest-Fast" / "UserData").exists()
 
 
 def test_smoke_test_skips_user_instance_lock_and_uses_isolated_data(tmp_path):
@@ -45,9 +45,9 @@ def test_smoke_test_skips_user_instance_lock_and_uses_isolated_data(tmp_path):
 
     project_root = Path(__file__).resolve().parents[2]
     local_app_data = tmp_path / "LocalAppData"
-    user_data_root = local_app_data / "ForTest" / "UserData"
+    user_data_root = local_app_data / "ForTest-Fast" / "UserData"
     user_data_root.mkdir(parents=True)
-    lock = QLockFile(str(user_data_root / "prd-to-case-native.lock"))
+    lock = QLockFile(str(user_data_root / "fortest-fast.lock"))
     lock.setStaleLockTime(0)
     assert lock.tryLock(0)
 
@@ -79,8 +79,8 @@ def test_smoke_test_skips_user_instance_lock_and_uses_isolated_data(tmp_path):
     payload = json.loads(diagnostics.read_text(encoding="utf-8"))
     diagnostics_root = Path(payload["data_root"])
     assert payload["diagnostics_isolated"] is True
-    assert payload["product"] == "ForTest"
-    assert payload["version"] == "0.2.19.261214001"
+    assert payload["product"] == "ForTest-Fast"
+    assert payload["version"] == "0.2.19.261214002"
     assert payload["backend_runtime_loaded"] is False
     assert payload["codex_runtime_loaded"] is False
     assert payload["first_paint_seconds"] < 3.0

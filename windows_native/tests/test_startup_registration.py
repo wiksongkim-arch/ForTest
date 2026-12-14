@@ -108,7 +108,7 @@ class _FakeRegistry:
 
 
 def test_build_command_for_packaged_application_quotes_executable() -> None:
-    executable = r"C:\Program Files\ForTest\ForTest.exe"
+    executable = r"C:\Program Files\ForTest-Fast\ForTest-Fast.exe"
 
     command = build_startup_command(executable_path=executable, frozen=True)
 
@@ -134,7 +134,7 @@ def test_enable_uses_only_hkcu_run_key_and_writes_expected_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry = _FakeRegistry()
-    executable = r"C:\Program Files\ForTest\ForTest.exe"
+    executable = r"C:\Program Files\ForTest-Fast\ForTest-Fast.exe"
     monkeypatch.setattr("windows_native.startup_registration.sys.frozen", True, raising=False)
     registration = StartupRegistration(
         Path(executable),
@@ -160,9 +160,9 @@ def test_existing_stale_or_non_string_registration_is_not_enabled(
     monkeypatch.setattr("windows_native.startup_registration.sys.frozen", True, raising=False)
     registry.keys.add((registry.HKEY_CURRENT_USER, RUN_KEY_PATH))
     key = (registry.HKEY_CURRENT_USER, RUN_KEY_PATH, VALUE_NAME)
-    registry.values[key] = (r"C:\Old\ForTest.exe --autostart", registry.REG_SZ)
+    registry.values[key] = (r"C:\Old\ForTest-Fast.exe --autostart", registry.REG_SZ)
     registration = StartupRegistration(
-        Path(r"C:\New\ForTest.exe"),
+        Path(r"C:\New\ForTest-Fast.exe"),
         registry,
     )
 
@@ -178,7 +178,7 @@ def test_disable_removes_value_and_is_idempotent(
     registry = _FakeRegistry()
     monkeypatch.setattr("windows_native.startup_registration.sys.frozen", True, raising=False)
     registration = StartupRegistration(
-        Path(r"C:\ForTest\ForTest.exe"),
+        Path(r"C:\ForTest-Fast\ForTest-Fast.exe"),
         registry,
     )
     registration.set_enabled(True)
@@ -195,7 +195,7 @@ def test_module_functions_accept_injected_registry_without_real_registry_access(
     monkeypatch.setattr("windows_native.startup_registration.sys.frozen", True, raising=False)
     options = {
         "registry_module": registry,
-        "executable_path": Path(r"C:\ForTest\ForTest.exe"),
+        "executable_path": Path(r"C:\ForTest-Fast\ForTest-Fast.exe"),
     }
 
     assert set_enabled(True, **options) is True
@@ -207,9 +207,9 @@ def test_module_functions_accept_injected_registry_without_real_registry_access(
 @pytest.mark.parametrize(
     ("operation", "message"),
     [
-        ("read", "读取 ForTest Windows 开机启动项失败"),
-        ("write", "启用 ForTest Windows 开机启动失败"),
-        ("delete", "关闭 ForTest Windows 开机启动失败"),
+        ("read", "读取 ForTest-Fast Windows 开机启动项失败"),
+        ("write", "启用 ForTest-Fast Windows 开机启动失败"),
+        ("delete", "关闭 ForTest-Fast Windows 开机启动失败"),
     ],
 )
 def test_registry_errors_are_wrapped_with_clear_context(
@@ -220,7 +220,7 @@ def test_registry_errors_are_wrapped_with_clear_context(
     registry = _FakeRegistry()
     monkeypatch.setattr("windows_native.startup_registration.sys.frozen", True, raising=False)
     registration = StartupRegistration(
-        Path(r"C:\ForTest\ForTest.exe"),
+        Path(r"C:\ForTest-Fast\ForTest-Fast.exe"),
         registry,
     )
 

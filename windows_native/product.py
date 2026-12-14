@@ -1,13 +1,13 @@
-"""ForTest 桌面端统一产品元数据。"""
+"""ForTest-Fast 桌面端统一产品元数据。"""
 
 from __future__ import annotations
 
 import os
 from collections.abc import Mapping
 
-PRODUCT_NAME = "ForTest"
-PRODUCT_VERSION = "0.2.19.261214001"
-EXECUTABLE_NAME = "ForTest.exe"
+PRODUCT_NAME = "ForTest-Fast"
+PRODUCT_VERSION = "0.2.19.261214002"
+EXECUTABLE_NAME = "ForTest-Fast.exe"
 
 
 def eim_feature_enabled(environment: Mapping[str, str] | None = None) -> bool:

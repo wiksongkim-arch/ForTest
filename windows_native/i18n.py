@@ -1,4 +1,4 @@
-"""ForTest 轻量级国际化目录。
+"""ForTest-Fast 轻量级国际化目录。
 
 界面以稳定语义键取词，缺失翻译会安全回退到简体中文；未来新增语言时只需增加
 语言元数据和对应字典，不需要改动业务层或持久化结构。
@@ -68,9 +68,9 @@ _ZH_TW = {
     "Jenkins 配置": "Jenkins 設定",
     "留空表示保留已保存 Token": "留空表示保留已儲存 Token",
     "Jenkins 配置已保存": "Jenkins 設定已儲存",
-    "当前 Jenkins 使用独立参数化任务，ForTest 会严格串行部署；为避免错误预期，不提供并发数量设置。": "目前 Jenkins 使用獨立參數化任務，ForTest 會嚴格依序部署；為避免錯誤預期，不提供並行數量設定。",
+    "当前 Jenkins 使用独立参数化任务，ForTest-Fast 会严格串行部署；为避免错误预期，不提供并发数量设置。": "目前 Jenkins 使用獨立參數化任務，ForTest-Fast 會嚴格依序部署；為避免錯誤預期，不提供並行數量設定。",
     "迭代部署任务之间保持串行；同一任务内的部署子任务会并行提交到 Jenkins 队列。": "迭代部署任務之間保持依序執行；同一任務內的部署子任務會並行提交到 Jenkins 佇列。",
-    "ForTest 已在运行": "ForTest 已在執行",
+    "ForTest-Fast 已在运行": "ForTest-Fast 已在執行",
     "程序已经启动，请切换到现有窗口。关闭现有窗口后即可重新启动。": "程式已經啟動，請切換到現有視窗。關閉現有視窗後即可重新啟動。",
     "正在准备本地数据…": "正在準備本機資料…",
     "正在加载业务服务…": "正在載入業務服務…",
@@ -426,10 +426,10 @@ _EN_US = {
     "Jenkins 配置": "Jenkins Settings",
     "留空表示保留已保存 Token": "Leave blank to keep the saved Token",
     "Jenkins 配置已保存": "Jenkins settings saved",
-    "当前 Jenkins 使用独立参数化任务，ForTest 会严格串行部署；为避免错误预期，不提供并发数量设置。": "Jenkins currently uses separate parameterized jobs. ForTest deploys them strictly in sequence, so no misleading concurrency setting is offered.",
+    "当前 Jenkins 使用独立参数化任务，ForTest-Fast 会严格串行部署；为避免错误预期，不提供并发数量设置。": "Jenkins currently uses separate parameterized jobs. ForTest-Fast deploys them strictly in sequence, so no misleading concurrency setting is offered.",
     "迭代部署任务之间保持串行；同一任务内的部署子任务会并行提交到 Jenkins 队列。": "Iteration tasks remain serial; deployment subtasks within one task are submitted to the Jenkins queue in parallel.",
-    "ForTest 已在运行": "ForTest is already running",
-    "程序已经启动，请切换到现有窗口。关闭现有窗口后即可重新启动。": "ForTest is already open. Switch to the existing window, or close it before starting again.",
+    "ForTest-Fast 已在运行": "ForTest-Fast is already running",
+    "程序已经启动，请切换到现有窗口。关闭现有窗口后即可重新启动。": "ForTest-Fast is already open. Switch to the existing window, or close it before starting again.",
     "正在准备本地数据…": "Preparing local data…",
     "正在加载业务服务…": "Loading application services…",
     "正在读取本地配置…": "Reading local settings…",
@@ -867,9 +867,9 @@ _ZH_TW.update(
         "发现新版本 v{version}": "發現新版本 v{version}",
         "当前已是最新版本（v{version}）": "目前已是最新版本（v{version}）",
         "检查更新失败：{message}": "檢查更新失敗：{message}",
-        "下载并安装 ForTest v{version}？安装程序启动后应用将退出。": "下載並安裝 ForTest v{version}？安裝程式啟動後應用程式將結束。",
-        "正在下载并校验 ForTest v{version}…": "正在下載並驗證 ForTest v{version}…",
-        "安装程序已启动，ForTest 即将退出。": "安裝程式已啟動，ForTest 即將結束。",
+        "下载并安装 ForTest-Fast v{version}？安装程序启动后应用将退出。": "下載並安裝 ForTest-Fast v{version}？安裝程式啟動後應用程式將結束。",
+        "正在下载并校验 ForTest-Fast v{version}…": "正在下載並驗證 ForTest-Fast v{version}…",
+        "安装程序已启动，ForTest-Fast 即将退出。": "安裝程式已啟動，ForTest-Fast 即將結束。",
         "立即更新失败：{message}": "立即更新失敗：{message}",
         "更新清单地址": "更新清單位址",
         "更新设置在下次启动应用时生效；地址留空时不会联网检查。": "更新設定會在下次啟動應用程式時生效；位址留空時不會連網檢查。",
@@ -1003,12 +1003,12 @@ _EN_US.update(
         "检查更新": "Check for Updates",
         "立即更新": "Update Now",
         "正在检查更新…": "Checking for updates…",
-        "发现新版本 v{version}": "ForTest v{version} is available",
-        "当前已是最新版本（v{version}）": "ForTest is up to date (v{version})",
+        "发现新版本 v{version}": "ForTest-Fast v{version} is available",
+        "当前已是最新版本（v{version}）": "ForTest-Fast is up to date (v{version})",
         "检查更新失败：{message}": "Update check failed: {message}",
-        "下载并安装 ForTest v{version}？安装程序启动后应用将退出。": "Download and install ForTest v{version}? The app will exit after the installer starts.",
-        "正在下载并校验 ForTest v{version}…": "Downloading and verifying ForTest v{version}…",
-        "安装程序已启动，ForTest 即将退出。": "The installer has started. ForTest will now exit.",
+        "下载并安装 ForTest-Fast v{version}？安装程序启动后应用将退出。": "Download and install ForTest-Fast v{version}? The app will exit after the installer starts.",
+        "正在下载并校验 ForTest-Fast v{version}…": "Downloading and verifying ForTest-Fast v{version}…",
+        "安装程序已启动，ForTest-Fast 即将退出。": "The installer has started. ForTest-Fast will now exit.",
         "立即更新失败：{message}": "Update failed: {message}",
         "更新清单地址": "Update Manifest URL",
         "更新设置在下次启动应用时生效；地址留空时不会联网检查。": "Update settings take effect the next time the app starts; an empty URL disables network checks.",
@@ -1160,7 +1160,7 @@ _EN_US.update(
         "每个 EIM 连接使用独立 DWS 配置目录，不读取全局登录状态。": "Each EIM connection uses an isolated DWS configuration directory and never reads global sign-in state.",
         "重新授权": "Reauthorize",
         "运行设置": "Runtime Settings",
-        "启动 ForTest 时恢复此前处于运行意图的 EIM 任务": "Restore EIM tasks previously intended to run when ForTest starts",
+        "启动 ForTest-Fast 时恢复此前处于运行意图的 EIM 任务": "Restore EIM tasks previously intended to run when ForTest-Fast starts",
         "日志保留天数": "Log Retention",
         " 天": " days",
         "保存运行设置": "Save Runtime Settings",
@@ -1565,7 +1565,7 @@ def _match_template(text: str, template: str) -> dict[str, str] | None:
 @lru_cache(maxsize=1)
 def _translation_indexes() -> tuple[
     dict[str, str],
-    tuple[tuple[str, re.Pattern[str]], ...],
+    dict[str, tuple[tuple[str, re.Pattern[str]], ...]],
 ]:
     """预建静态反向索引和少量动态模板索引，保证控件数量线性扩展。"""
 
@@ -1575,7 +1575,7 @@ def _translation_indexes() -> tuple[
         for source, translated in catalog.items():
             exact_sources.setdefault(translated, source)
     sources = tuple(dict.fromkeys((*_ZH_TW, *_EN_US)))
-    dynamic_templates: list[tuple[str, re.Pattern[str]]] = []
+    dynamic_templates: list[tuple[str, re.Pattern[str], str]] = []
     seen_dynamic: set[tuple[str, str]] = set()
     for source in sources:
         candidates = [source]
@@ -1592,8 +1592,16 @@ def _translation_indexes() -> tuple[
             dynamic_key = (source, template)
             if compiled is not None and dynamic_key not in seen_dynamic:
                 seen_dynamic.add(dynamic_key)
-                dynamic_templates.append((source, compiled[0]))
-    return exact_sources, tuple(dynamic_templates)
+                initial = "" if template.startswith("{") else template[0]
+                dynamic_templates.append((source, compiled[0], initial))
+    # 先按首字筛除不可能命中的模板。参数开头的模板仍按原顺序参与各组匹配。
+    return exact_sources, {
+        first: tuple(
+            (source, pattern) for source, pattern, initial in dynamic_templates
+            if not initial or initial == first
+        )
+        for first in {""} | {entry[2] for entry in dynamic_templates}
+    }
 
 
 @lru_cache(maxsize=2048)
@@ -1606,7 +1614,7 @@ def _cached_source_text_and_values(
     source = exact_sources.get(text)
     if source is not None:
         return source, ()
-    for source, pattern in dynamic_templates:
+    for source, pattern in dynamic_templates.get(text[:1], dynamic_templates[""]):
         match = pattern.fullmatch(text)
         if match is not None:
             return source, tuple(match.groupdict().items())
@@ -1656,11 +1664,14 @@ def translate_widget_tree(root: Any) -> None:
             if source not in _ZH_TW and source not in _EN_US and stored_source:
                 source = str(stored_source)
             if source in _ZH_TW or source in _EN_US:
-                widget.setProperty("i18n_source_text", source)
-                if isinstance(widget, QGroupBox):
-                    widget.setTitle(tr(source, **values))
-                else:
-                    widget.setText(tr(source, **values))
+                if stored_source != source:
+                    widget.setProperty("i18n_source_text", source)
+                translated = tr(source, **values)
+                if text_value != translated:
+                    if isinstance(widget, QGroupBox):
+                        widget.setTitle(translated)
+                    else:
+                        widget.setText(translated)
         if isinstance(widget, (QLineEdit, QPlainTextEdit)):
             placeholder = widget.placeholderText()
             source = widget.property("i18n_placeholder") or _source_text(placeholder)
@@ -1686,10 +1697,28 @@ def translate_widget_tree(root: Any) -> None:
                     item.setData(Qt.UserRole + 99, source)
                     item.setText(tr(source))
         if isinstance(widget, QComboBox):
+            # 长列表中的模型、项目等业务名称通常没有译文。仅当控件能可靠地
+            # 报告内容变化时才跳过重复遍历，普通 Qt 下拉框仍逐项检查。
+            revision = getattr(widget, "_items_revision", None)
+            stamp = (_CURRENT_LANGUAGE, revision)
+            if revision is not None and getattr(widget, "_translated_items", None) == stamp:
+                continue
             for index in range(widget.count()):
-                source = widget.itemData(index, Qt.UserRole + 99) or _source_text(
-                    widget.itemText(index)
-                )
+                text = widget.itemText(index)
+                source, values = _cached_source_text_and_values(text)
                 if source in _ZH_TW or source in _EN_US:
-                    widget.setItemData(index, source, Qt.UserRole + 99)
-                    widget.setItemText(index, tr(source))
+                    # 不同词条可能共用英文译文，如“时间”和“时刻”。仅当当前
+                    # 显示值仍是原词条的译文时复用它，手工改名后重新识别。
+                    role = Qt.UserRole + 99
+                    stored = widget.itemData(index, role)
+                    if isinstance(stored, str) and (
+                        text == stored or any(cat.get(stored) == text for cat in _CATALOGS.values())
+                    ):
+                        source = stored
+                    elif not values and stored != source:
+                        widget.setItemData(index, source, role)
+                    translated = tr(source, **dict(values))
+                    if translated != text:
+                        widget.setItemText(index, translated)
+            if revision is not None:
+                widget._translated_items = stamp

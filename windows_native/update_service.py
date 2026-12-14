@@ -69,7 +69,7 @@ class UpdateService:
         self._staging_dir = Path(data_root) / "updates" / "staging"
         self._headers = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": "ForTest-Update-Service",
+            "User-Agent": "ForTest-Fast-Update-Service",
             "X-GitHub-Api-Version": "2022-11-28",
         }
         self.reload()
@@ -96,12 +96,9 @@ class UpdateService:
         self.reload()
         owner, repository = self._repository_parts()
         api = f"https://api.github.com/repos/{owner}/{repository}/releases"
-        if self.state.channel == "stable":
-            payload = self._request_json(f"{api}/latest")
-            releases = [payload]
-        else:
-            payload = self._request_json(f"{api}?per_page=30")
-            releases = payload if isinstance(payload, list) else []
+        # 仓库的 latest 留给常规版。只接收专属标签，避免两个产品互相覆盖。
+        payload = self._request_json(f"{api}?per_page=100")
+        releases = payload if isinstance(payload, list) else []
 
         candidates: list[tuple[tuple[Any, ...], str, dict[str, Any]]] = []
         for release in releases:
@@ -109,8 +106,11 @@ class UpdateService:
                 continue
             if self.state.channel == "stable" and bool(release.get("prerelease")):
                 continue
+            tag = str(release.get("tag_name") or "")
+            if not tag.startswith("fast-v"):
+                continue
             try:
-                version = _normalized_version(release.get("tag_name"))
+                version = _normalized_version(tag.removeprefix("fast-"))
                 candidates.append((_version_key(version), version, release))
             except UpdateError:
                 continue
@@ -177,16 +177,16 @@ class UpdateService:
         repository: str,
         version: str,
     ) -> dict[str, Any]:
-        expected_name = f"ForTest-Windows-x64-Setup-{version}.exe"
+        expected_name = f"ForTest-Fast-Windows-x64-Setup-{version}.exe"
         assets = [item for item in release.get("assets") or [] if isinstance(item, dict)]
         asset = next(
             (item for item in assets if str(item.get("name") or "") == expected_name),
             None,
         )
         if asset is None:
-            raise UpdateError(f"ForTest v{version} 缺少 Windows x64 安装包")
+            raise UpdateError(f"ForTest-Fast v{version} 缺少 Windows x64 安装包")
         url = str(asset.get("browser_download_url") or "")
-        self._validate_release_url(url, owner, repository)
+        self._validate_release_url(url, owner, repository, version, expected_name)
         size = int(asset.get("size") or 0)
         if not 0 < size <= _MAX_DOWNLOAD_BYTES:
             raise UpdateError("更新安装包大小异常")
@@ -205,7 +205,7 @@ class UpdateService:
             if checksum_asset is None:
                 raise UpdateError("更新 Release 缺少 SHA-256 校验文件")
             checksum_url = str(checksum_asset.get("browser_download_url") or "")
-            self._validate_release_url(checksum_url, owner, repository)
+            self._validate_release_url(checksum_url, owner, repository, version, f"{expected_name}.sha256")
             match = _SHA256_PATTERN.search(self._request_checksum(checksum_url))
         if match is None:
             raise UpdateError("更新 Release 的 SHA-256 校验值无效")
@@ -242,12 +242,12 @@ class UpdateService:
         asset = update.get("asset")
         if not isinstance(asset, dict):
             raise UpdateError("更新信息缺少安装包")
-        expected_name = f"ForTest-Windows-x64-Setup-{version}.exe"
+        expected_name = f"ForTest-Fast-Windows-x64-Setup-{version}.exe"
         if str(asset.get("name") or "") != expected_name:
             raise UpdateError("更新安装包名称异常")
         owner, repository = self._repository_parts()
         url = str(asset.get("url") or "")
-        self._validate_release_url(url, owner, repository)
+        self._validate_release_url(url, owner, repository, version, expected_name)
         expected_size = int(asset.get("size") or 0)
         expected_digest = str(asset.get("sha256") or "").casefold()
         if not 0 < expected_size <= _MAX_DOWNLOAD_BYTES:
@@ -303,20 +303,23 @@ class UpdateService:
             temporary.unlink(missing_ok=True)
 
     @staticmethod
-    def _validate_release_url(url: str, owner: str, repository: str) -> None:
+    def _validate_release_url(
+        url: str, owner: str, repository: str, version: str, name: str,
+    ) -> None:
         parsed = urlsplit(url)
         try:
             port = parsed.port
         except ValueError:
             raise UpdateError("GitHub Release 下载地址异常") from None
-        prefix = f"/{owner}/{repository}/releases/download/".casefold()
+        expected = f"/{owner}/{repository}/releases/download/fast-v{version}/{name}"
         if (
             parsed.scheme != "https"
             or parsed.hostname != "github.com"
             or port not in {None, 443}
             or parsed.username
             or parsed.password
-            or not parsed.path.casefold().startswith(prefix)
+            or parsed.path != expected
+            or parsed.query or parsed.fragment
         ):
             raise UpdateError("GitHub Release 下载地址异常")
 

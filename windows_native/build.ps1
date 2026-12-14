@@ -70,13 +70,13 @@ VSVersionInfo(
       StringTable(
         u'080404b0',
         [
-          StringStruct(u'CompanyName', u'ForTest'),
-          StringStruct(u'FileDescription', u'ForTest 测试与部署工具'),
+          StringStruct(u'CompanyName', u'ForTest-Fast'),
+          StringStruct(u'FileDescription', u'ForTest-Fast 测试与部署工具'),
           StringStruct(u'FileVersion', u'$version'),
-          StringStruct(u'InternalName', u'ForTest'),
+          StringStruct(u'InternalName', u'ForTest-Fast'),
           StringStruct(u'LegalCopyright', u'Copyright (C) 2026'),
-          StringStruct(u'OriginalFilename', u'ForTest.exe'),
-          StringStruct(u'ProductName', u'ForTest'),
+          StringStruct(u'OriginalFilename', u'ForTest-Fast.exe'),
+          StringStruct(u'ProductName', u'ForTest-Fast'),
           StringStruct(u'ProductVersion', u'$version')
         ]
       )
@@ -353,12 +353,12 @@ if (
     throw 'PyInstaller dependency isolation check failed.'
 }
 
-$packagedExe = Join-Path $distRoot 'ForTest\ForTest.exe'
+$packagedExe = Join-Path $distRoot 'ForTest-Fast\ForTest-Fast.exe'
 if (-not (Test-Path -LiteralPath $packagedExe)) {
     throw "Packaged application was not created: $packagedExe"
 }
 Assert-X64PortableExecutable -Path $packagedExe
-$packagedDwsRoot = Join-Path $distRoot "ForTest\_internal\windows_native\runtimes\dws\v$dwsVersion"
+$packagedDwsRoot = Join-Path $distRoot "ForTest-Fast\_internal\windows_native\runtimes\dws\v$dwsVersion"
 $packagedDws = Join-Path $packagedDwsRoot 'dws.exe'
 if (
     -not (Test-Path -LiteralPath $packagedDws) -or
@@ -378,7 +378,7 @@ Write-Step 'Auditing packaged modules and files for private data'
 $artifactPrivacyReport = Join-Path $buildRoot 'package-privacy-artifact.json'
 & $pythonExe (Join-Path $nativeRoot 'package_privacy.py') artifact `
     --project-root $projectRoot `
-    --artifact-root (Join-Path $distRoot 'ForTest') `
+    --artifact-root (Join-Path $distRoot 'ForTest-Fast') `
     --executable $packagedExe `
     --report $artifactPrivacyReport
 if ($LASTEXITCODE -ne 0) { throw 'Packaged privacy audit failed.' }
@@ -480,11 +480,11 @@ if (-not $SkipInstaller) {
     }
     & $isccExe "/DMyAppVersion=$version" "/DMyWindowsVersion=$windowsVersion" (Join-Path $nativeRoot 'installer.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
-    $installer = Join-Path $distRoot "installer\ForTest-Windows-x64-Setup-$version.exe"
+    $installer = Join-Path $distRoot "installer\ForTest-Fast-Windows-x64-Setup-$version.exe"
     if (-not (Test-Path -LiteralPath $installer)) {
         throw "Installer was not created: $installer"
     }
     Assert-X64PortableExecutable -Path $installer
 }
 
-Write-Step "Build completed: ForTest $version native Windows x64"
+Write-Step "Build completed: ForTest-Fast $version native Windows x64"

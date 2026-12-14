@@ -1416,18 +1416,18 @@ class OtherSettingsPanel(QWidget):
             self,
             "立即更新",
             tr(
-                "下载并安装 ForTest v{version}？安装程序启动后应用将退出。",
+                "下载并安装 ForTest-Fast v{version}？安装程序启动后应用将退出。",
                 version=version,
             ),
         ):
             return
         self._set_update_busy(True)
         self.update_status.setText(
-            tr("正在下载并校验 ForTest v{version}…", version=version)
+            tr("正在下载并校验 ForTest-Fast v{version}…", version=version)
         )
 
         def success(_path: str) -> None:
-            self.update_status.setText(tr("安装程序已启动，ForTest 即将退出。"))
+            self.update_status.setText(tr("安装程序已启动，ForTest-Fast 即将退出。"))
             request_application_exit(
                 "update_installer_launched",
                 version=version,

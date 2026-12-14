@@ -9,6 +9,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import (
+    QEvent,
+    QObject,
     QPoint,
     QPointF,
     QProcess,
@@ -44,6 +46,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTabBar,
     QTabWidget,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -171,35 +174,112 @@ class ThemedCheckBox(QCheckBox):
         painter.drawText(text_rect, text_alignment, self.text())
 
 
+class _ComboPopup(QListView):
+    """按悬停位置读取提示，避免每次打开都逐行写回模型。"""
+
+    def viewportEvent(self, event) -> bool:  # noqa: N802 - Qt API
+        if event.type() == QEvent.ToolTip:
+            index = self.indexAt(event.pos())
+            if index.isValid() and not index.data(Qt.ToolTipRole):
+                QToolTip.showText(event.globalPos(), str(index.data() or ""), self.viewport())
+                return True
+        return super().viewportEvent(event)
+
+
 class SmoothComboBox(QComboBox):
     """统一的圆角下拉框：完整展示文案，并禁止滚轮误切选项。"""
 
     MINIMUM_CONTENT_WIDTH = 116
     MAXIMUM_CONTENT_WIDTH = 360
     MAXIMUM_POPUP_WIDTH = 560
+    _METRIC_EVENTS = {
+        QEvent.FontChange, QEvent.StyleChange, QEvent.LanguageChange,
+        QEvent.ScreenChangeInternal, QEvent.DevicePixelRatioChange,
+    }
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._automatic_minimum_width = self.MINIMUM_CONTENT_WIDTH
-        self._metrics_update_pending = False
+        self._items_revision = 0
+        self._text_width: int | None = None
+        self._popup_width: int | None = None
+        self._metrics_timer = QTimer(self)
+        self._metrics_timer.setSingleShot(True)
+        self._metrics_timer.timeout.connect(self._update_content_metrics)
         self.setMinimumWidth(self.MINIMUM_CONTENT_WIDTH)
         self.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self.setMinimumContentsLength(10)
-        view = QListView(self)
+        view = _ComboPopup(self)
         view.setObjectName("smoothComboPopup")
         view.setUniformItemSizes(True)
         view.setVerticalScrollMode(QListView.ScrollPerPixel)
         view.setTextElideMode(Qt.TextElideMode.ElideNone)
         self.setView(view)
         self.setMaxVisibleItems(8)
-        model = self.model()
-        model.rowsInserted.connect(self._queue_content_metrics_update)
-        model.rowsRemoved.connect(self._queue_content_metrics_update)
-        model.modelReset.connect(self._queue_content_metrics_update)
-        model.dataChanged.connect(self._queue_content_metrics_update)
+        self._watch_model()
         self.currentTextChanged.connect(self._sync_current_tooltip)
+
+    def _watch_model(self) -> None:
+        model = self.model()
+        self._model_connections = [
+            signal.connect(self._queue_content_metrics_update)
+            for signal in (
+                model.rowsInserted, model.rowsRemoved, model.rowsMoved,
+                model.columnsInserted, model.columnsRemoved, model.columnsMoved,
+                model.modelReset, model.layoutChanged, model.dataChanged,
+            )
+        ]
+
+    def setModel(self, model) -> None:  # noqa: N802 - Qt API
+        # 外部模型可被多个控件共用，只断开本实例注册的信号。
+        if model is self.model():
+            return
+        for connection in self._model_connections:
+            QObject.disconnect(connection)
+        super().setModel(model)
+        self._watch_model()
+        self._queue_content_metrics_update()
+
+    def setModelColumn(self, column) -> None:  # noqa: N802 - Qt API
+        super().setModelColumn(column)
+        self._queue_content_metrics_update()
+
+    def setRootModelIndex(self, index) -> None:  # noqa: N802 - Qt API
+        super().setRootModelIndex(index)
+        self._queue_content_metrics_update()
+
+    def setIconSize(self, size) -> None:  # noqa: N802 - Qt API
+        super().setIconSize(size)
+        self._queue_content_metrics_update()
+
+    def setView(self, view) -> None:  # noqa: N802 - Qt API
+        super().setView(view)
+        view.installEventFilter(self)
+        view.iconSizeChanged.connect(self._queue_content_metrics_update)
+        self._queue_content_metrics_update()
+
+    def setItemDelegate(self, delegate) -> None:  # noqa: N802 - Qt API
+        super().setItemDelegate(delegate)
+        self._queue_content_metrics_update()
+
+    def changeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().changeEvent(event)
+        if event.type() in self._METRIC_EVENTS and hasattr(self, "_metrics_timer"):
+            self._queue_content_metrics_update()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt API
+        # 弹层可能单独应用字体、主题或缩放设置。
+        if event.type() in self._METRIC_EVENTS and hasattr(self, "_metrics_timer"):
+            self._queue_content_metrics_update()
+        return super().eventFilter(watched, event)
+
+    def itemData(self, index, role=Qt.UserRole):  # noqa: N802 - Qt API
+        value = super().itemData(index, role)
+        if role == Qt.ToolTipRole and not value and 0 <= index < self.count():
+            return self.itemText(index)
+        return value
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802 - Qt API
         # 下拉框获得焦点时滚动页面，不应悄悄修改当前选项。
@@ -208,7 +288,7 @@ class SmoothComboBox(QComboBox):
     def showPopup(self) -> None:  # noqa: N802 - Qt API
         self._update_content_metrics()
         super().showPopup()
-        QTimer.singleShot(0, self._polish_popup)
+        QTimer.singleShot(0, self, self._polish_popup)
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
         """在所有主题和缩放倍率下绘制一致的细线下拉箭头。"""
@@ -231,50 +311,46 @@ class SmoothComboBox(QComboBox):
     def popup_width_hint(self) -> int:
         """返回能容纳最长选项的弹层宽度，并设置合理的桌面上限。"""
 
-        view_width = max(0, self.view().sizeHintForColumn(0)) + 34
-        text_width = self._longest_text_width() + 54
+        # 只缓存内容决定的宽度；窗口尺寸变化时随时使用最新的控件宽度。
+        if self._popup_width is None:
+            self._popup_width = max(
+                max(0, self.view().sizeHintForColumn(self.modelColumn())) + 34,
+                self._longest_text_width() + 54,
+            )
         return min(
             self.MAXIMUM_POPUP_WIDTH,
-            max(self.width(), self.MINIMUM_CONTENT_WIDTH, view_width, text_width),
+            max(self.width(), self.MINIMUM_CONTENT_WIDTH, self._popup_width),
         )
 
     def _queue_content_metrics_update(self, *_args) -> None:
-        if self._metrics_update_pending:
-            return
-        self._metrics_update_pending = True
-        QTimer.singleShot(0, self._update_content_metrics)
+        # 立即失效，避免同一事件循环内先查询得到旧宽度；成批插入仅排一次布局。
+        self._text_width = self._popup_width = None
+        self._items_revision += 1
+        if not self._metrics_timer.isActive():
+            self._metrics_timer.start(0)
 
     def _update_content_metrics(self) -> None:
         """按当前字体测量选项，布局允许时优先完整展示当前文案。"""
 
-        self._metrics_update_pending = False
-        try:
-            desired = min(
-                self.MAXIMUM_CONTENT_WIDTH,
-                max(self.MINIMUM_CONTENT_WIDTH, self._longest_text_width() + 54),
-            )
-        except RuntimeError:
-            # 弹窗刚关闭时排队的 0ms 布局任务可能晚于 C++ 控件销毁执行。
-            return
+        self._metrics_timer.stop()
+        desired = min(
+            self.MAXIMUM_CONTENT_WIDTH,
+            max(self.MINIMUM_CONTENT_WIDTH, self._longest_text_width() + 54),
+        )
         # 调用方显式设置的更大最小宽度优先；自动宽度仍可随语言和选项变化。
         if self.minimumWidth() <= self._automatic_minimum_width:
             self.setMinimumWidth(desired)
         self._automatic_minimum_width = desired
-        for index in range(self.count()):
-            if not self.itemData(index, Qt.ItemDataRole.ToolTipRole):
-                self.setItemData(
-                    index,
-                    self.itemText(index),
-                    Qt.ItemDataRole.ToolTipRole,
-                )
         self._sync_current_tooltip(self.currentText())
 
     def _longest_text_width(self) -> int:
-        metrics = QFontMetrics(self.font())
-        return max(
-            (metrics.horizontalAdvance(self.itemText(index)) for index in range(self.count())),
-            default=0,
-        )
+        if self._text_width is None:
+            metrics = QFontMetrics(self.font())
+            self._text_width = max(
+                (metrics.horizontalAdvance(self.itemText(i)) for i in range(self.count())),
+                default=0,
+            )
+        return self._text_width
 
     def _sync_current_tooltip(self, text: str) -> None:
         """极窄窗口被迫压缩时，悬停仍能查看完整选中项。"""
@@ -283,6 +359,8 @@ class SmoothComboBox(QComboBox):
 
     def _polish_popup(self) -> None:
         view = self.view()
+        if not view.isVisible():
+            return
         popup = view.window()
         if popup is None:
             return

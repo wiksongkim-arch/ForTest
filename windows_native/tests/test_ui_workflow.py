@@ -1,4 +1,4 @@
-"""ForTest 原生界面的离屏工作流测试。"""
+"""ForTest-Fast 原生界面的离屏工作流测试。"""
 
 from __future__ import annotations
 
@@ -122,14 +122,14 @@ class FakeService:
                     "online": True,
                     "installed": False,
                     "bundled": False,
-                    "path": "C:/ForTest/runtimes/codex/packages/0.147.0/codex.exe",
+                    "path": "C:/ForTest-Fast/runtimes/codex/packages/0.147.0/codex.exe",
                 },
                 {
                     "version": "0.144.4",
                     "online": True,
                     "installed": True,
                     "bundled": True,
-                    "path": "C:/ForTest/bundled/codex.exe",
+                    "path": "C:/ForTest-Fast/bundled/codex.exe",
                 },
             ],
             "fetched_at": 1 if refresh else 0,
@@ -309,9 +309,9 @@ class FakeService:
         selected = self.codex_runtime_state
         version = "0.144.4" if selected == "bundled" else selected
         path = (
-            "C:/ForTest/bundled/codex.exe"
+            "C:/ForTest-Fast/bundled/codex.exe"
             if selected == "bundled"
-            else f"C:/ForTest/runtimes/codex/packages/{version}/codex.exe"
+            else f"C:/ForTest-Fast/runtimes/codex/packages/{version}/codex.exe"
         )
         runtime = {
             "selection": selected,
@@ -411,7 +411,7 @@ class FakeService:
 
     def install_update(self, update: dict) -> str:
         self.installed_update = copy.deepcopy(update)
-        return "C:/ForTest/updates/installer.exe"
+        return "C:/ForTest-Fast/updates/installer.exe"
 
     def get_application_preferences(self) -> dict:
         return copy.deepcopy(self.application_preferences)
@@ -809,7 +809,7 @@ def test_default_eim_entry_and_full_version_fit_sidebar(app: QApplication, monke
         window.switch_page(2, refresh=False)
         assert window.stack.currentWidget() is window.eim_page
         label = window.findChild(QLabel, "versionLabel")
-        assert label.text() == "ForTest v0.2.19.261214001"
+        assert label.text() == "ForTest-Fast v0.2.19.261214002"
         assert label.wordWrap()
         # 完整版本文字必须在固定宽度侧栏内可见，不能与配置按钮互相挤压。
         bounds = label.fontMetrics().boundingRect(
@@ -1572,9 +1572,9 @@ def test_home_copy_and_task_table_headers(workflow):
 
 def test_window_branding_is_compact_and_language_switches_immediately(workflow):
     window, _service, _manager, _theme = workflow
-    assert window.windowTitle() == "ForTest"
+    assert window.windowTitle() == "ForTest-Fast"
     assert not window.findChildren(QLabel, "brandIcon")
-    assert any(label.text() == "ForTest v0.2.19.261214001" for label in window.findChildren(QLabel))
+    assert any(label.text() == "ForTest-Fast v0.2.19.261214002" for label in window.findChildren(QLabel))
 
     window.change_language("en_US")
     assert [window.nav_group.button(index).text() for index in range(4)] == [
@@ -2044,7 +2044,7 @@ def test_successful_update_uses_main_window_shutdown_path(
         "available": True,
         "current_version": "0.2.15",
         "version": "0.2.16",
-        "asset": {"name": "ForTest-Windows-x64-Setup-0.2.16.exe"},
+        "asset": {"name": "ForTest-Fast-Windows-x64-Setup-0.2.16.exe"},
     }
     panel.apply_update_result(update)
     shutdown_calls: list[bool] = []
@@ -2063,7 +2063,7 @@ def test_successful_update_uses_main_window_shutdown_path(
 
     assert service.installed_update == update
     assert shutdown_calls == [True]
-    assert panel.update_status.text() == "安装程序已启动，ForTest 即将退出。"
+    assert panel.update_status.text() == "安装程序已启动，ForTest-Fast 即将退出。"
 
 
 def test_prompt_steps_save_ordered_custom_model_policy(workflow, app: QApplication):
@@ -2156,7 +2156,7 @@ def test_edit_dialog_runtime_refresh_keeps_users_current_cli_version(workflow):
     selected = "0.147.0"
     dialog.cli_version.setCurrentIndex(dialog.cli_version.findData(selected))
     refreshed = service.get_codex_runtime_catalog(refresh=True)
-    refreshed_path = "C:/ForTest/refreshed/codex-0.147.0.exe"
+    refreshed_path = "C:/ForTest-Fast/refreshed/codex-0.147.0.exe"
     refreshed["versions"][0]["path"] = refreshed_path
 
     dialog.apply_runtime_catalog(refreshed)
@@ -2283,7 +2283,7 @@ def test_panel_switches_cli_then_refreshes_models_from_same_version(workflow):
         service.get_local_codex_runtime_catalog(),
     )
     selected = "0.147.0"
-    selected_path = "C:/ForTest/runtimes/codex/packages/0.147.0/codex.exe"
+    selected_path = "C:/ForTest-Fast/runtimes/codex/packages/0.147.0/codex.exe"
     dialog.cli_version.setCurrentIndex(dialog.cli_version.findData(selected))
 
     panel._switch_editor_cli_version(dialog, selected, "bundled")
@@ -2472,7 +2472,7 @@ def test_panel_restores_previous_cli_version_when_switch_fails(workflow):
 
     assert service.codex_runtime_state == "bundled"
     assert dialog.cli_version.currentData() == "bundled"
-    assert dialog.cli_path.text() == "C:/ForTest/bundled/codex.exe"
+    assert dialog.cli_path.text() == "C:/ForTest-Fast/bundled/codex.exe"
     assert dialog._confirmed_cli_version == "bundled"
     assert dialog.cli_source.isEnabled()
     assert dialog.cli_version.isEnabled()

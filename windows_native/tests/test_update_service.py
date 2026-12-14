@@ -48,26 +48,26 @@ class _Session:
 
     def get(self, url: str, **_kwargs):
         if "api.github.com" in url:
-            name = f"ForTest-Windows-x64-Setup-{self.version}.exe"
+            name = f"ForTest-Fast-Windows-x64-Setup-{self.version}.exe"
             return _Response(
-                payload={
-                    "tag_name": f"v{self.version}",
+                payload=[{
+                    "tag_name": f"fast-v{self.version}",
                     "draft": False,
                     "prerelease": False,
                     "published_at": "2026-09-01T00:00:00Z",
-                    "html_url": f"https://github.com/wiksongkim-arch/ForTest/releases/tag/v{self.version}",
+                    "html_url": f"https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v{self.version}",
                     "assets": [
                         {
                             "name": name,
                             "browser_download_url": (
                                 "https://github.com/wiksongkim-arch/ForTest/"
-                                f"releases/download/v{self.version}/{name}"
+                                f"releases/download/fast-v{self.version}/{name}"
                             ),
                             "size": len(self.installer),
                             "digest": f"sha256:{self.digest}",
                         }
                     ],
-                },
+                }],
                 url=url,
             )
         return _Response(
@@ -93,7 +93,7 @@ def test_update_download_is_verified_before_launcher_runs(tmp_path):
     assert update["available"] is True
     assert update["version"] == "0.2.15"
     assert launched == [installed]
-    assert installed.endswith("ForTest-Windows-x64-Setup-0.2.15.exe")
+    assert installed.endswith("ForTest-Fast-Windows-x64-Setup-0.2.15.exe")
 
 
 def test_update_rejects_non_github_redirect_before_launch(tmp_path):
@@ -136,5 +136,26 @@ def test_date_iteration_installer_keeps_exact_filename_and_digest_checks(tmp_pat
     service = UpdateService(tmp_path, DesktopPreferences(tmp_path), session=session,
                             launcher=launched.append, current_version="0.2.18")
     path = service.download_and_launch(service.check_for_update())
-    assert path.endswith("ForTest-Windows-x64-Setup-0.2.18.261204003.exe")
+    assert path.endswith("ForTest-Fast-Windows-x64-Setup-0.2.18.261204003.exe")
     assert launched == [path]
+
+
+def test_fast_update_rejects_other_channels_and_swapped_paths(tmp_path):
+    """即便同仓库提供更高常规版、草稿、预览版，也不能越过 Fast 稳定通道。"""
+    session = _Session(_x64_pe())
+    service = UpdateService(tmp_path, DesktopPreferences(tmp_path), session=session, current_version="0.2.14")
+    release = session.get("https://api.github.com").json()[0]
+    service._request_json = lambda url: [
+        {"tag_name": "v1.2.3"}, {"tag_name": "fast-v1.2.4", "draft": True},
+        {"tag_name": "fast-v1.2.5", "prerelease": True}, release,
+    ]
+    update = service.check_for_update()
+    assert update["version"] == "0.2.15"
+    for wrong in ("/v0.2.15/", "/fast-v0.2.16/"):
+        changed = dict(update["asset"])
+        changed["url"] = changed["url"].replace("/fast-v0.2.15/", wrong)
+        with pytest.raises(UpdateError, match="下载地址异常"):
+            service.download_and_launch({**update, "asset": changed})
+    release["tag_name"] = "v0.2.15"
+    with pytest.raises(UpdateError, match="没有可用"):
+        service.check_for_update()

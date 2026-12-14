@@ -5,7 +5,8 @@ from typing import Protocol
 import keyring
 
 
-SERVICE_NAME = "PRDtoCASE"
+# Fast 仅访问独立凭据空间，卸载时不会清理常规版凭据。
+SERVICE_NAME = "ForTest-Fast"
 
 
 class SecretStore(Protocol):
