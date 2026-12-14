@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import zipfile
 from types import SimpleNamespace
 
@@ -267,3 +268,27 @@ def test_import_rejects_malformed_binding_even_with_recomputed_digest(tmp_path) 
     with pytest.raises(ValueError, match="manifest.json"):
         target.import_task(path, **params)
     assert target.repository.list_tasks() == before
+
+
+def test_shutdown_closes_idle_and_inflight_handles_even_if_stop_fails(tmp_path) -> None:
+    service, _ = _service(tmp_path)
+
+    def stop_all(*, app_exit):
+        assert app_exit
+        raise RuntimeError("模拟停止失败")
+
+    service.supervisor = SimpleNamespace(stop_all=stop_all)
+    with service.repository._connect() as active:
+        with service.repository._connect() as idle:
+            assert idle is not active
+        with service.repository._connect() as reused:
+            assert reused is idle
+        with pytest.raises(RuntimeError, match="停止失败"):
+            service.shutdown()
+        with pytest.raises(sqlite3.ProgrammingError):
+            idle.execute("SELECT 1")
+        # 关停不能提前关闭仍由工作线程独占的连接。
+        assert active.execute("SELECT 1").fetchone()[0] == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        active.execute("SELECT 1")
+    service.repository.close()

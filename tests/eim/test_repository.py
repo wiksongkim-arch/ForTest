@@ -6,8 +6,10 @@ import json
 import os
 import sqlite3
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -445,3 +447,105 @@ def test_stop_race_returns_claimed_event_and_delivery_to_their_queues(tmp_path: 
         ).fetchone()[0] == "pending"
     assert repository.claim_events() == []
     assert repository.claim_due_deliveries() == []
+
+
+def test_v5_upgrade_indexes_only_today_and_preserves_existing_rows(tmp_path, monkeypatch) -> None:
+    # 在 UTC 午夜两侧创建历史、成功、失败和仅排队任务，覆盖原来的全部统计口径。
+    repo, first = _repository(tmp_path)
+    second = repo.copy_task(first.task_id)
+    first_version = _publish(repo, first, "first")
+    second_version = _publish(repo, second, "second")
+
+    def insert(task, version, event_id, timestamp, state):
+        monkeypatch.setattr("backend.eim.repository.utc_now", lambda: timestamp)
+        event = _event(task.connection_id, event_id)
+        event.received_at = timestamp
+        assert repo.insert_event(task.task_id, event)
+        delivery = repo.enqueue_delivery(
+            task_id=task.task_id, version_id=version.version_id, event_id=event_id,
+            destination_id=task.destination_id, action_name="append", payload={},
+        )
+        repo.update_delivery(delivery, state)
+
+    today = "2026-01-02T00:00:00.000+00:00"
+    insert(first, first_version, "old", "2026-01-01T23:59:59.999+00:00", DeliveryState.COMPLETED)
+    insert(first, first_version, "ok", today, DeliveryState.COMPLETED)
+    insert(first, first_version, "error", today, DeliveryState.DEAD_LETTER)
+    insert(second, second_version, "pending", today, DeliveryState.PENDING)
+    # 还原普通版 v5 的索引集合，模拟已有数据的首次启动。
+    with repo._connect() as db:
+        db.executescript('''
+            DROP INDEX idx_eim_inbox_received;
+            DROP INDEX idx_eim_outbox_daily;
+            DROP INDEX idx_eim_inbox_event;
+            DROP INDEX idx_eim_outbox_event;
+        ''')
+    repo.close()
+    upgraded = EIMRepository(repo.database_path)
+    queries = []
+    with upgraded._connect() as db:
+        db.set_trace_callback(queries.append)
+    assert upgraded.count_overview() == {
+        "running": 0, "stopped": 2, "degraded": 0,
+        "received_today": 3, "archived_today": 1, "failed_today": 1,
+    }
+    assert upgraded.task_counts_today() == {
+        first.task_id: {"archived_today": 1, "failed_today": 1},
+        second.task_id: {"archived_today": 0, "failed_today": 0},
+    }
+    with upgraded._connect() as db:
+        db.set_trace_callback(None)
+        assert db.execute("SELECT version FROM eim_schema_version").fetchone()[0] == 5
+        assert db.execute("SELECT COUNT(*) FROM eim_event_inbox").fetchone()[0] == 4
+        assert db.execute("SELECT COUNT(*) FROM eim_delivery_outbox").fetchone()[0] == 4
+        # 固定执行计划的关键属性，避免机器负载引起耗时断言抖动。
+        metrics = [sql for sql in queries if "eim_delivery_outbox" in sql or "eim_event_inbox" in sql]
+        assert len(metrics) == 3
+        for sql in metrics:
+            plan = [row["detail"] for row in db.execute("EXPLAIN QUERY PLAN " + sql)]
+            assert any("SEARCH" in step and "COVERING INDEX" in step for step in plan), plan
+    upgraded.close()
+
+
+def test_failed_edit_rolls_back_after_nested_lookup_and_releases_write_lock(
+    tmp_path, monkeypatch,
+) -> None:
+    repo, task = _repository(tmp_path)
+
+    def fail_audit(connection, **_):
+        assert connection.in_transaction
+        assert repo._required_task(connection, task.task_id).name == "未提交"
+        assert repo.get_task(task.task_id).name == task.name
+        raise RuntimeError("模拟写入审计失败")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(repo, "_append_audit_row", fail_audit)
+        with pytest.raises(RuntimeError, match="审计失败"):
+            repo.update_task_draft(task.task_id, name="未提交", destination_id=task.destination_id)
+    assert repo.get_task(task.task_id) == task
+    assert repo.update_task_draft(task.task_id, name="已提交").draft_revision == 2
+    repo.close()
+
+
+def test_parallel_leases_and_claims_are_exclusive(tmp_path) -> None:
+    repo, task = _repository(tmp_path)
+    repo.transition_observed(task.task_id, ObservedState.STARTING, desired=DesiredState.RUNNING)
+    repo.transition_observed(task.task_id, ObservedState.RUNNING)
+    barrier = Barrier(6, timeout=20)
+    event = _event(task.connection_id)
+
+    def work(_):
+        # 所有线程同时持有连接，随后争抢插入和领取同一事件。
+        with repo._connect() as db:
+            barrier.wait()
+            assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 15000
+        inserted = repo.insert_event(task.task_id, event)
+        return id(db), inserted, len(repo.claim_events())
+
+    with ThreadPoolExecutor(max_workers=6) as workers:
+        results = list(workers.map(work, range(6)))
+    assert len({item[0] for item in results}) == 6
+    assert sum(item[1] for item in results) == sum(item[2] for item in results) == 1
+    assert len(repo._idle) <= 4
+    repo.close()

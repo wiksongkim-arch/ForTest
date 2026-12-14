@@ -69,7 +69,11 @@ class EIMApplicationService:
         return self.supervisor.restore_desired() if restore else []
 
     def shutdown(self) -> None:
-        self.supervisor.stop_all(app_exit=True)
+        try:
+            self.supervisor.stop_all(app_exit=True)
+        finally:
+            # 即使消费者停止时抛错，也要释放 Windows 上的 SQLite 文件句柄。
+            self.repository.close()
 
     def overview(self) -> dict[str, Any]:
         connections = self.repository.list_connections()
