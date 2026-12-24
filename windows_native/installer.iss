@@ -1,10 +1,10 @@
-; ForTest-Fast 0.2.21.261225001 纯原生 Windows x64 安装器。
+; ForTest-Fast 0.2.21.261225002 纯原生 Windows x64 安装器。
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.21.261225001"
+  #define MyAppVersion "0.2.21.261225002"
 #endif
 #ifndef MyWindowsVersion
   ; Windows 数字资源每段限 16 位；完整日期迭代使用文本产品版本。
-  #define MyWindowsVersion "0.2.21.1"
+  #define MyWindowsVersion "0.2.21.2"
 #endif
 
 #define MyAppName "ForTest-Fast"
