@@ -19,7 +19,7 @@ from filelock import FileLock
 
 from backend.ai.types import TEST_CASE_FIELDS
 from backend.security.redaction import redact_text
-from services.dingtalk_mcp import DingTalkMCPService, extract_node_id
+from services.dingtalk_mcp import DingTalkMCPError, DingTalkMCPService, extract_node_id
 from services.dingtalk_spreadsheet import DingTalkSpreadSheetMCPService
 from utils.excel_writer import CASE_COLUMNS, ExcelWriter
 
@@ -192,10 +192,10 @@ class DingTalkOutputWriter:
 
                 sheets = self.spreadsheet_service.get_all_sheets(node_id)
                 if not isinstance(sheets, list) or not sheets:
-                    raise RuntimeError("未找到可写工作表")
+                    raise DingTalkOutputError(node_id, doc_url, "未找到可写工作表")
                 sheet_id = sheets[0].get("sheetId")
                 if not isinstance(sheet_id, str) or not sheet_id:
-                    raise RuntimeError("工作表标识无效")
+                    raise DingTalkOutputError(node_id, doc_url, "工作表标识无效")
 
                 csv_text, expected_rows = self._serialize_cases(safe_cases)
                 self.spreadsheet_service.clear_range(
@@ -220,6 +220,13 @@ class DingTalkOutputWriter:
                 )
         except DingTalkOutputError:
             raise
+        except DingTalkMCPError as exc:
+            # 业务错误已脱敏，保留错误码方便定位；其余异常仍只展示类型。
+            raise DingTalkOutputError(
+                node_id,
+                doc_url,
+                f"钉钉输出失败：{exc}",
+            ) from None
         except Exception as exc:
             stage = "钉钉输出"
             raise DingTalkOutputError(
@@ -237,12 +244,18 @@ class DingTalkOutputWriter:
         local_output_dir: str | Path,
     ) -> OutputWriteResult:
         """Re-verify an already written remote result after a transient read."""
-        sheets = self.spreadsheet_service.get_all_sheets(node_id)
+        doc_url = self._document_url(node_id)
+        try:
+            sheets = self.spreadsheet_service.get_all_sheets(node_id)
+        except DingTalkMCPError as exc:
+            raise DingTalkOutputError(
+                node_id, doc_url, f"钉钉已有输出重新验收失败：{exc}"
+            ) from None
         if not isinstance(sheets, list) or not sheets:
-            raise DingTalkOutputError(node_id, self._document_url(node_id), "未找到可读工作表")
+            raise DingTalkOutputError(node_id, doc_url, "未找到可读工作表")
         sheet_id = sheets[0].get("sheetId")
         if not isinstance(sheet_id, str) or not sheet_id:
-            raise DingTalkOutputError(node_id, self._document_url(node_id), "工作表标识无效")
+            raise DingTalkOutputError(node_id, doc_url, "工作表标识无效")
         range_address = f"A1:K{max(0, int(expected_case_count)) + 1}"
         try:
             readback = self.spreadsheet_service.get_range_as_csv(
@@ -256,10 +269,16 @@ class DingTalkOutputWriter:
             )
         except DingTalkOutputError:
             raise
+        except DingTalkMCPError as exc:
+            raise DingTalkOutputError(
+                node_id,
+                doc_url,
+                f"钉钉已有输出重新验收失败：{exc}",
+            ) from None
         except Exception as exc:
             raise DingTalkOutputError(
                 node_id,
-                self._document_url(node_id),
+                doc_url,
                 f"钉钉已有输出重新验收失败（{type(exc).__name__}）",
             ) from None
 

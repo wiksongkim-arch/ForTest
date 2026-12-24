@@ -610,6 +610,21 @@ def _require_extension(info: dict, expected: str) -> None:
         raise DingTalkMCPError(f"节点类型必须为 {expected}")
 
 
+def _require_worksheet_list(service, node_id: str, label: str) -> list[dict]:
+    """读取工作表列表；仅在读取成功且确实为空时报告没有工作表。"""
+
+    try:
+        sheet_list = service.get_all_sheets(node_id)
+    except DingTalkMCPError as exc:
+        # 业务失败保留脱敏后的真实错误码，不再误报为“没有工作表”。
+        raise DingTalkMCPError(
+            f"读取{label}工作表失败：{redact_text(str(exc))}"
+        ) from None
+    if not sheet_list:
+        raise DingTalkMCPError(f"{label}没有工作表")
+    return sheet_list
+
+
 def _set_request_deadline(target, deadline: float) -> None:
     setter = getattr(target, "set_request_deadline", None)
     if callable(setter):
@@ -907,10 +922,8 @@ def _run_document_connection_test_locked(
         _require_extension(template_info, "axls")
         checks.append({"name": "output_template", "ok": True})
 
-        if not sheets.get_all_sheets(content_id):
-            raise DingTalkMCPError("内容模板没有工作表")
-        if not sheets.get_all_sheets(template_id):
-            raise DingTalkMCPError("输出模板没有工作表")
+        _require_worksheet_list(sheets, content_id, "内容模板")
+        _require_worksheet_list(sheets, template_id, "输出模板")
         checks.append({"name": "template_sheets", "ok": True})
 
         folder_info = document.get_document_info(folder_id)
@@ -943,9 +956,7 @@ def _run_document_connection_test_locked(
             poll.visible_timeout,
         )
         _set_request_deadline(sheets, write_deadline)
-        probe_sheets = sheets.get_all_sheets(probe_id)
-        if not probe_sheets:
-            raise DingTalkMCPError("连接测试文件没有工作表")
+        probe_sheets = _require_worksheet_list(sheets, probe_id, "连接测试文件")
         _set_request_deadline(sheets, write_deadline)
         sheets.set_range_from_csv(
             probe_id,

@@ -7,7 +7,7 @@ from typing import Dict, Any, List
 from services.dingtalk_mcp import (
     DingTalkMCPClient,
     DingTalkMCPError,
-    unwrap_tool_result,
+    require_success_result,
 )
 
 
@@ -26,9 +26,15 @@ class DingTalkSpreadSheetMCPService(DingTalkMCPClient):
     """钉钉电子表格 MCP 服务。"""
 
     def get_all_sheets(self, node_id: str) -> list[dict[str, Any]]:
-        """获取所有工作表"""
+        """获取所有工作表；业务失败或缺少列表字段时抛出带错误码的异常。"""
+
         payload = self._require_dict("get_all_sheets", {"nodeId": node_id})
-        sheets = payload.get("sheets", payload.get("items", []))
+        if "sheets" in payload:
+            sheets = payload["sheets"]
+        elif "items" in payload:
+            sheets = payload["items"]
+        else:
+            raise DingTalkMCPError("get_all_sheets 未返回工作表列表")
         if not isinstance(sheets, list) or any(
             not isinstance(item, dict) for item in sheets
         ):
@@ -105,8 +111,12 @@ class DingTalkSpreadSheetMCPService(DingTalkMCPClient):
         return csv_text
 
     def get_sheet(self, node_id: str, sheet_id: str) -> Dict[str, Any]:
-        """获取工作表信息"""
-        return self.call_tool("get_sheet", {"nodeId": node_id, "sheetId": sheet_id})
+        """获取工作表信息；业务失败时抛出带错误码的异常。"""
+
+        return self._require_dict(
+            "get_sheet",
+            {"nodeId": node_id, "sheetId": sheet_id},
+        )
 
     def get_range(self, node_id: str, sheet_id: str, start_row: int = 0, end_row: int = None,
                  start_column: int = 0, end_column: int = None) -> Dict[str, Any]:
@@ -226,7 +236,8 @@ class DingTalkSpreadSheetMCPService(DingTalkMCPClient):
         texts.append(f"=== 工作表: {sheet_name} ===")
 
         # 新网关优先返回 structuredContent，旧网关使用 content 中的 JSON 文本。
-        payload = unwrap_tool_result("get_range", data_result)
+        # 读取范围同样校验业务状态，避免网关失败时被当成空表数据。
+        payload = require_success_result("get_range", data_result)
         for row in payload.get("displayValues", payload.get("values", [])):
             if isinstance(row, list):
                 texts.append(" | ".join("" if cell is None else str(cell) for cell in row))

@@ -61,10 +61,27 @@ def unwrap_tool_result(tool_name: str, result: object) -> dict[str, Any]:
     return result
 
 
+def _gateway_failure_detail(payload: dict[str, Any]) -> str:
+    """提取并脱敏网关业务失败的错误码与说明，禁止回显地址、密钥或超长响应。"""
+
+    parts: list[str] = []
+    for key, limit in (("errorCode", 120), ("errorMsg", 300)):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(redact_text(value.strip())[:limit])
+    return "：".join(parts)
+
+
 def require_success_result(tool_name: str, result: object) -> dict[str, Any]:
+    """校验网关业务状态；success/ok 为 false 时抛出带脱敏错误码的异常。"""
+
     payload = unwrap_tool_result(tool_name, result)
     if payload.get("success") is False or payload.get("ok") is False:
-        raise DingTalkMCPError(f"{tool_name} 执行失败")
+        detail = _gateway_failure_detail(payload)
+        message = (
+            f"{tool_name} 执行失败：{detail}" if detail else f"{tool_name} 执行失败"
+        )
+        raise DingTalkMCPError(message)
     return payload
 
 
@@ -76,8 +93,10 @@ class DingTalkMCPClient(DingTalkMCPTransport):
         tool_name: str,
         arguments: Dict[str, Any],
     ) -> dict[str, Any]:
+        """调用工具并拆包；网关明确返回业务失败时保留脱敏后的真实原因。"""
+
         try:
-            return unwrap_tool_result(
+            return require_success_result(
                 tool_name,
                 self.call_tool(tool_name, arguments),
             )
@@ -93,17 +112,9 @@ class DingTalkMCPClient(DingTalkMCPTransport):
         tool_name: str,
         arguments: Dict[str, Any],
     ) -> None:
-        try:
-            require_success_result(
-                tool_name,
-                self.call_tool(tool_name, arguments),
-            )
-        except DingTalkMCPError as exc:
-            raise DingTalkMCPError(str(exc)) from None
-        except Exception as exc:
-            raise DingTalkMCPError(
-                f"{tool_name} 调用失败（{type(exc).__name__}）"
-            ) from None
+        """只校验操作是否成功，不向调用方返回数据载荷。"""
+
+        self._require_dict(tool_name, arguments)
 
 
 class _DirectorySnapshot(list):

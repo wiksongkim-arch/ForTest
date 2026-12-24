@@ -27,7 +27,12 @@ from backend.security.redaction import redact_log_text, redact_text
 from backend.settings.models import ProviderName, SettingsSnapshot
 from backend.settings.service import SettingsService
 from services.dingtalk_mcp import DingTalkMCPService, extract_node_id
-from services.dingtalk_output import DingTalkOutputWriter, LocalTemplateOutputWriter, OutputWriteResult
+from services.dingtalk_output import (
+    DingTalkOutputWriter,
+    LocalTemplateOutputWriter,
+    OutputWriteError,
+    OutputWriteResult,
+)
 from services.dingtalk_spreadsheet import DingTalkSpreadSheetMCPService
 from services.requirement_documents import (
     DingTalkRequirementDocumentReader,
@@ -588,6 +593,9 @@ def _recover_existing(
             count,
             snapshot.settings.document.local_output_dir,
         )
+    except OutputWriteError as exc:
+        # 输出异常的脱敏详情已可直接展示，保留真实业务错误原因。
+        raise HTTPException(status_code=502, detail=exc.redacted_detail) from None
     except Exception as exc:
         raise HTTPException(
             status_code=502,
