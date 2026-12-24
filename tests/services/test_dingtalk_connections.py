@@ -105,7 +105,28 @@ def test_modern_tool_discovery_handles_pagination_and_sse_without_waiting_for_eo
     assert kwargs["headers"]["MCP-Protocol-Version"] == (
         kwargs["json"]["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
     )
+    assert kwargs["headers"]["MCP-Protocol-Version"] == "2025-11-25"
     assert all(reply.close.called for reply in replies)
+
+
+def test_gateway_requests_use_common_supported_protocol_version():
+    """网关混合节点只共同支持 2025-11-25，探测与工具调用不得发送不受支持的版本。"""
+
+    replies = [
+        result(1, tools=[tool("get_document_info")]),
+        result(2, structuredContent={"name": "ok"}),
+    ]
+    with patch("requests.post", side_effect=replies) as post:
+        assert DingTalkMCPService(endpoint()).get_document_info("doc") == {"name": "ok"}
+    assert post.call_count == 2
+    for call in post.call_args_list:
+        assert call.kwargs["headers"]["MCP-Protocol-Version"] == "2025-11-25"
+        assert (
+            call.kwargs["json"]["params"]["_meta"][
+                "io.modelcontextprotocol/protocolVersion"
+            ]
+            == "2025-11-25"
+        )
 
 
 def test_handshake_gateway_preserves_negotiated_version_and_session():

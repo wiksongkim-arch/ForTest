@@ -12,7 +12,8 @@ import requests
 from backend.security.url_validation import MCPURLValidationError, normalize_https_mcp_url
 from services.dingtalk_config import is_dingtalk_gateway
 
-_VERSION = "2026-07-28"
+# 钉钉网关各节点统一支持 2025-11-25；部分节点不接受 2026-07-28 会导致工具调用偶发 HTTP 400。
+_VERSION = "2025-11-25"
 _LEGACY_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _CLIENT = {"name": "ForTest", "version": "1.0"}
 _MAX_STREAM_BYTES = 32 * 1024 * 1024
