@@ -4,7 +4,7 @@
 
 由 Codex 协助开发、面向软件测试工程师的 Windows 桌面工具，聚焦 Jenkins 快捷部署、高质量测试用例生成与钉钉事件归档。
 
-[下载 ForTest-Fast](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.20.261214003) · [提交问题](https://github.com/wiksongkim-arch/ForTest/issues) · [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
+[下载 ForTest-Fast](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225001) · [提交问题](https://github.com/wiksongkim-arch/ForTest/issues) · [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
 ## 简介
 
@@ -12,14 +12,12 @@ ForTest-Fast 是一款使用 Codex 参与开发、面向软件测试工程师的
 
 当前版本为纯 Windows x64 桌面应用，不依赖浏览器界面，也不会启动 Streamlit、FastAPI 或本地 Web 服务；目前包含 **Jenkins 快捷部署**、**测试用例生成**，以及 **EIM 监听**。
 
-## v0.2.20.261214003 更新摘要
+## v0.2.21.261225001 更新摘要
 
 - 可与[常规版](https://github.com/wiksongkim-arch/ForTest/releases/latest)并存。Fast 有独立的用户目录、应用保存的凭据、开机启动项和更新通道。系统环境变量和本机 Codex 登录仍可共用。首次使用请配置连接。卸载 Fast 会保留常规版及其数据。
-- 部署和生成列表按需刷新，切换任务仍可查看完整日志和历史批次。调度器空闲时跳过未变化的任务文件，其他实例修改数据后会重新读取。
-- EIM 工作台按需读取最近日志，批量导入样例时统一提交。模型设置复用未变的配置信息，切换账号时仍会检查当前凭据。
-- 用例配置新增[钉钉 MCP 市场](https://aihub.dingtalk.com/#/mcp-market/mcp)入口。分别获取文档和表格的连接后，可粘贴完整 HTTP 地址或 JSON 配置并只读检测。连接中包含凭据，请勿转发。
-- EIM 跨设备导入会对照目标结构恢复事件 ID 绑定，兼容旧包中的 “EIM 事件 ID” 等带空格的字段名。若无法唯一匹配，请在工作台手动绑定专用文本字段。
-- 在 AI 配置中选定厂商并填写密钥后，可刷新账号可用的模型。已有配置需选中模型并保存才会切换，仍支持手动填写模型 ID。
+- 修复钉钉文档配置“测试当前配置”在网关业务失败时误报“没有工作表”的问题：读取工作表、文档内容和输出写作会透出脱敏后的真实错误码与说明，仅在调用成功且确实为空时提示空模板。
+- 内容模板加载失败会触发“模板加载失败”安全降级并记录日志，不再静默产出空字段规范和组件模板。
+- 用例配置继续提供[钉钉 MCP 市场](https://aihub.dingtalk.com/#/mcp-market/mcp)入口。分别获取文档和表格的连接后，可粘贴完整 HTTP 地址或 JSON 配置并只读检测。连接中包含凭据，请勿转发。
 
 ## 核心能力
 
@@ -80,7 +78,7 @@ EIM 监听使用固定校验、独立配置目录的 DWS v1.0.60 接收钉钉群
 
 ### 安装与首次使用
 
-1. 打开 [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.20.261214003)，下载 `ForTest-Fast-Windows-x64-Setup-0.2.20.261214003.exe`。
+1. 打开 [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225001)，下载 `ForTest-Fast-Windows-x64-Setup-0.2.21.261225001.exe`。
 2. 从 `0.2.18` 或更早版本升级时，请直接下载并运行新版安装包；旧版更新检查尚不识别日期迭代标签。
 3. 对照 Release 页面提供的 SHA-256 校验值确认文件完整性，然后运行安装程序。ForTest-Fast 默认安装到当前用户目录，不要求管理员权限。
 4. 启动 ForTest-Fast，根据首页配置状态完成必要设置：

@@ -4,7 +4,7 @@ English | [简体中文](./README.md)
 
 A native Windows desktop tool developed with the assistance of Codex for software test engineers, focused on Jenkins deployment, high-quality test case generation, and DingTalk event archiving.
 
-[Download ForTest-Fast](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.20.261214003) · [Report an issue](https://github.com/wiksongkim-arch/ForTest/issues) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
+[Download ForTest-Fast](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225001) · [Report an issue](https://github.com/wiksongkim-arch/ForTest/issues) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
 
 ## Introduction
 
@@ -12,14 +12,12 @@ ForTest-Fast is a Windows desktop tool developed with the assistance of Codex fo
 
 The current release is a fully native Windows x64 desktop application. It does not depend on a browser interface and does not start Streamlit, FastAPI, or a local web service. It contains **Jenkins Quick Deploy**, **Test Case Generation**, and **EIM Monitoring**.
 
-## v0.2.20.261214003 Highlights
+## v0.2.21.261225001 Highlights
 
 - Install alongside the [standard edition](https://github.com/wiksongkim-arch/ForTest/releases/latest). Fast keeps its own settings, saved credentials, startup entry and update channel. System environment variables and the local Codex login remain shared. Configure connections on first launch. Uninstalling Fast leaves the standard edition intact.
-- Deployment and generation lists refresh changed rows. Open a task for its full history. The idle scheduler skips unchanged files and detects updates from other instances.
-- EIM reads recent logs on demand and imports samples in batches. Model settings reuse unchanged configuration data while checking credentials for the current account.
+- Fix “Test Current Settings” in DingTalk document settings reporting “no worksheet” on gateway business failures. Worksheet listing, document content reads and output writing now surface redacted error codes and messages, and only report an empty template after a successful call with no sheets.
+- Content template load failures now trigger the “template load failed” safe degradation and log entry instead of silently producing empty field specifications and component templates.
 - Open the [DingTalk MCP Market](https://aihub.dingtalk.com/#/mcp-market/mcp) from test case settings. Get the Docs and Sheets connections separately, paste each HTTP URL or JSON configuration and run a read-only check. Keep these credentials private.
-- EIM checks imported event ID bindings against the destination schema. Legacy packages also support spaced field names such as “EIM 事件 ID”. If the match is ambiguous, bind a dedicated text field in the workbench.
-- Select a provider and enter your key in AI settings to refresh the models available to your account. Select and save a replacement to change an existing configuration. You can still enter a model ID manually.
 
 ## Core Capabilities
 
@@ -80,7 +78,7 @@ This roadmap describes the current direction of exploration and is not a commitm
 
 ### Installation and First Use
 
-1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.20.261214003) and download `ForTest-Fast-Windows-x64-Setup-0.2.20.261214003.exe`.
+1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225001) and download `ForTest-Fast-Windows-x64-Setup-0.2.21.261225001.exe`.
 2. When upgrading from `0.2.18` or earlier, download and run the new installer directly; those versions do not recognize dated iteration tags in their update checker.
 3. Compare the file against the SHA-256 value on the Release page, then run the installer. ForTest-Fast installs to the current user's directory by default and does not require administrator privileges.
 4. Start ForTest-Fast and complete the required setup shown on the home screen:

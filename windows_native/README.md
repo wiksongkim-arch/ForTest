@@ -6,9 +6,9 @@ FastAPI、Uvicorn、Streamlit、WebView，也不监听本地端口。
 
 ## 当前版本
 
-- 版本号：`0.2.20.261214003`
-- 版本格式：`major.minor.patch.yymmddxxx`，`yymmdd` 按 Asia/Shanghai 当天日期，`xxx` 为当日迭代 `001`–`999`；本次使用 `0.2.20.261214003`。
-- 界面、产品文本版本、标签和安装包使用完整版本；Windows 数字资源每段限 16 位，因此本次兼容映射为 `0.2.20.3`，更新检查比较完整日期迭代。
+- 版本号：`0.2.21.261225001`
+- 版本格式：`major.minor.patch.yymmddxxx`，`yymmdd` 按 Asia/Shanghai 当天日期，`xxx` 为当日迭代 `001`–`999`；本次使用 `0.2.21.261225001`。
+- 界面、产品文本版本、标签和安装包使用完整版本；Windows 数字资源每段限 16 位，因此本次兼容映射为 `0.2.21.1`，更新检查比较完整日期迭代。
 - EIM 监听默认开放，无需启用变量；显式 `FORTEST_ENABLE_EIM=0` 可用于临时关闭。
 - 外观模式：跟随系统、浅色、深色
 - 任务模式：持久化任务列表与可配置的并行执行队列
@@ -47,7 +47,7 @@ Fast 与常规版可并行运行。首次启动需要单独配置，卸载不会
 最终安装包位于：
 
 ```text
-windows_native\dist\installer\ForTest-Fast-Windows-x64-Setup-0.2.20.261214003.exe
+windows_native\dist\installer\ForTest-Fast-Windows-x64-Setup-0.2.21.261225001.exe
 ```
 
 构建生成的诊断、隐私审计和安装日志保存在本机 `windows_native/.build/`。

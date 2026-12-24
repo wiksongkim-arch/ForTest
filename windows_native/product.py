@@ -6,7 +6,7 @@ import os
 from collections.abc import Mapping
 
 PRODUCT_NAME = "ForTest-Fast"
-PRODUCT_VERSION = "0.2.20.261214003"
+PRODUCT_VERSION = "0.2.21.261225001"
 EXECUTABLE_NAME = "ForTest-Fast.exe"
 
 
