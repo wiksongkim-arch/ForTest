@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from windows_native.json_store import AtomicJsonStore, retry_io
 
+from backend.ai.provider_specs import NOT_APPLICABLE
 from services.requirement_documents import RequirementDocumentSource
 from windows_native.errors import friendly_error
 
@@ -807,8 +808,12 @@ class TaskManager:
             "provider": str(info.get("provider") or "unknown"),
             "model_name": str(info.get("model_name") or "未知"),
             "model_version": str(info.get("model_version") or "未知"),
-            "reasoning_effort": str(info.get("reasoning_effort") or "不适用"),
-            "inference_speed": str(info.get("inference_speed") or "standard"),
+            "reasoning_effort": str(
+                info.get("reasoning_effort") or NOT_APPLICABLE
+            ),
+            "inference_speed": str(
+                info.get("inference_speed") or NOT_APPLICABLE
+            ),
             "runtime": str(info.get("runtime") or "unknown"),
         }
         with self._condition:
@@ -833,8 +838,8 @@ class TaskManager:
                 f"{model_info.get('model_name', '未知')} / "
                 f"{model_info.get('model_version', '未知')}"
             ),
-            f"推理强度：{model_info.get('reasoning_effort', '不适用')}",
-            f"推理速度：{model_info.get('inference_speed', 'standard')}",
+            f"推理强度：{model_info.get('reasoning_effort', NOT_APPLICABLE)}",
+            f"推理速度：{model_info.get('inference_speed', NOT_APPLICABLE)}",
             f"运行方式：{model_info.get('runtime', 'unknown')}",
         ]
 

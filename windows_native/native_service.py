@@ -30,7 +30,9 @@ from backend.ai.configuration_health import (  # noqa: E402
     test_cloud_configuration,
 )
 from backend.ai.provider_specs import (  # noqa: E402
+    NOT_APPLICABLE,
     PROVIDER_SPEC_BY_ID,
+    effective_model_capabilities,
 )
 from backend.api.routes import (  # noqa: E402
     GenerateRequest,
@@ -357,22 +359,21 @@ class NativeService:
             ordered = active
             strategy = "按配置顺序"
         first = ordered[0] if ordered else None
+        # 与真实请求参数同源：按首条配置的模型能力推导实际生效值与回退默认值。
+        effective = (
+            effective_model_capabilities(first)
+            if first is not None
+            else {
+                "reasoning_effort": NOT_APPLICABLE,
+                "inference_speed": NOT_APPLICABLE,
+            }
+        )
         return {
             "provider": "mixed",
             "model_name": strategy,
             "model_version": " → ".join(item.model for item in ordered),
-            "reasoning_effort": (
-                first.reasoning_effort.value
-                if first is not None
-                and first.provider == AIConfigurationProvider.codex
-                else "不适用"
-            ),
-            "inference_speed": (
-                first.inference_speed.value
-                if first is not None
-                and first.provider == AIConfigurationProvider.codex
-                else "standard"
-            ),
+            "reasoning_effort": effective["reasoning_effort"],
+            "inference_speed": effective["inference_speed"],
             "runtime": "能力路由",
         }
 

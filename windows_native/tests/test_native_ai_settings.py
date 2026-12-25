@@ -173,3 +173,122 @@ def test_cloud_refresh_uses_unsaved_form_and_never_writes_draft(tmp_path, monkey
     with pytest.raises(ValueError):
         native.get_cloud_configuration_models(item)
     assert get.call_count == 3
+
+
+def _native_ai_service(tmp_path):
+    secrets = MemorySecretStore()
+    settings = SettingsService(
+        SettingsRepository(tmp_path / "settings.json"),
+        secrets,
+        environment={},
+    )
+    native = NativeService.__new__(NativeService)
+    native.settings = settings
+    native.codex_runtimes = RuntimeStub(str(tmp_path / "codex.exe"))
+    return native
+
+
+def _deepseek_payload(**overrides):
+    return {
+        "id": "deepseek",
+        "name": "DeepSeek",
+        "provider": "deepseek",
+        "model": "deepseek-flash",
+        "base_url": "https://api.deepseek.com",
+        "reasoning_effort": "max",
+        "inference_speed": "standard",
+        "response_format_mode": "json_object",
+        "vision_enabled": False,
+        "api_key": "synthetic-deepseek-key",
+        **overrides,
+    }
+
+
+def _codex_payload(configuration_id, model, effort, speed):
+    return {
+        "id": configuration_id,
+        "name": configuration_id,
+        "provider": "codex",
+        "model": model,
+        "reasoning_effort": effort,
+        "inference_speed": speed,
+        "codex_cli_source": "builtin",
+        "codex_cli_version": "bundled",
+    }
+
+
+def test_generation_model_info_reports_effective_deepseek_values(tmp_path):
+    native = _native_ai_service(tmp_path)
+    native.save_ai_configuration(_deepseek_payload())
+    native.save_ai_configuration(_codex_payload("luna", "gpt-5.6-luna", "max", "fast"))
+    native.save_ai_configuration(_codex_payload("sol", "gpt-6.1-sol", "xhigh", "standard"))
+
+    info = native.generation_model_info()
+
+    assert info == {
+        "provider": "mixed",
+        "model_name": "按配置顺序",
+        "model_version": "deepseek-flash → gpt-5.6-luna → gpt-6.1-sol",
+        "reasoning_effort": "max",
+        "inference_speed": "不适用",
+        "runtime": "能力路由",
+    }
+
+
+def test_generation_model_info_uses_capability_fallback_and_not_applicable(tmp_path):
+    native = _native_ai_service(tmp_path)
+    native.save_ai_configuration(
+        _deepseek_payload(reasoning_effort="low")
+    )
+
+    info = native.generation_model_info()
+
+    # 配置值不在 DeepSeek 支持列表时，显示与请求一致的默认 high。
+    assert info["reasoning_effort"] == "high"
+    assert info["inference_speed"] == "不适用"
+
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other = _native_ai_service(other_dir)
+    other.save_ai_configuration(
+        {
+            "id": "minimax",
+            "name": "MiniMax",
+            "provider": "minimax",
+            "model": "MiniMax-M3.1-Flash",
+            "base_url": "https://api.minimaxi.com/v1",
+            "api_key": "synthetic-minimax-key",
+        }
+    )
+    unsupported = other.generation_model_info()
+    assert unsupported["reasoning_effort"] == "不适用"
+    assert unsupported["inference_speed"] == "不适用"
+
+
+def test_generation_model_info_follows_custom_policy_first_configuration(tmp_path):
+    native = _native_ai_service(tmp_path)
+    native.save_ai_configuration(_codex_payload("sol", "gpt-6.1-sol", "xhigh", "standard"))
+    native.save_ai_configuration(_deepseek_payload())
+    native.save_test_case_model_policy("case_generation", "custom", ["deepseek", "sol"])
+
+    info = native.generation_model_info()
+
+    assert info["model_name"] == "自定义模型链"
+    assert info["model_version"] == "deepseek-flash → gpt-6.1-sol"
+    assert info["reasoning_effort"] == "max"
+    assert info["inference_speed"] == "不适用"
+
+
+def test_native_deepseek_save_normalizes_legacy_incompatible_flags(tmp_path):
+    native = _native_ai_service(tmp_path)
+
+    view = native.save_ai_configuration(
+        _deepseek_payload(
+            vision_enabled=True,
+            response_format_mode="json_schema",
+        )
+    )
+
+    item = view["configurations"][0]
+    assert item["vision_enabled"] is False
+    assert item["response_format_mode"] == "json_object"

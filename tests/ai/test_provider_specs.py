@@ -5,13 +5,19 @@ from __future__ import annotations
 from backend.ai.openai_compatible_provider import OpenAICompatibleProvider
 from backend.ai.provider_specs import (
     PROVIDER_SPEC_BY_ID,
+    effective_model_capabilities,
+    normalize_ai_configuration,
+    openai_compatible_preset,
     openai_compatible_request_options,
     provider_model_capabilities,
+    provider_specs_view,
 )
 from backend.settings.models import (
     AIConfiguration,
     AIConfigurationProvider,
+    OpenAICompatiblePreset,
     OpenAICompatibleSettings,
+    ResponseFormatMode,
 )
 
 
@@ -137,6 +143,108 @@ def test_unknown_or_unsupported_models_emit_no_invented_options():
         assert openai_compatible_request_options(
             _configuration(provider, model)
         ) == {}
+
+
+def test_provider_spec_view_exposes_supported_response_formats():
+    specs = {item["provider"]: item for item in provider_specs_view()}
+
+    assert specs["deepseek"]["response_format_modes"] == ["json_object"]
+    assert specs["openai"]["response_format_modes"] == [
+        "json_schema",
+        "json_object",
+    ]
+
+
+def test_effective_capabilities_match_real_request_values():
+    deepseek = _configuration(
+        AIConfigurationProvider.deepseek,
+        "deepseek-flash",
+        effort="max",
+    )
+    assert effective_model_capabilities(deepseek) == {
+        "reasoning_effort": "max",
+        "inference_speed": "不适用",
+    }
+    assert openai_compatible_request_options(deepseek) == {
+        "thinking": {"type": "enabled"},
+        "reasoning_effort": "max",
+    }
+
+    # 配置档位不在支持列表时，显示值与真实请求都回退到同源默认值。
+    fallback = _configuration(
+        AIConfigurationProvider.deepseek,
+        "deepseek-v4-pro",
+        effort="low",
+    )
+    assert effective_model_capabilities(fallback)["reasoning_effort"] == "high"
+    assert openai_compatible_request_options(fallback)["reasoning_effort"] == "high"
+
+    codex = _configuration(
+        AIConfigurationProvider.codex,
+        "gpt-5.6-sol",
+        effort="xhigh",
+        speed="fast",
+    )
+    assert effective_model_capabilities(codex) == {
+        "reasoning_effort": "xhigh",
+        "inference_speed": "fast",
+    }
+
+    doubao = _configuration(
+        AIConfigurationProvider.doubao,
+        "doubao-seed-2-0-lite-260215",
+        effort="medium",
+        speed="fast",
+    )
+    assert effective_model_capabilities(doubao) == {
+        "reasoning_effort": "medium",
+        "inference_speed": "fast",
+    }
+
+    for provider, model in (
+        (AIConfigurationProvider.minimax, "MiniMax-M2.7"),
+        (AIConfigurationProvider.kimi, "kimi-k2.6"),
+        (AIConfigurationProvider.deepseek, "unknown-model"),
+    ):
+        configuration = _configuration(provider, model)
+        assert effective_model_capabilities(configuration) == {
+            "reasoning_effort": "不适用",
+            "inference_speed": "不适用",
+        }
+
+
+def test_deepseek_configuration_normalizes_to_text_only_json_object():
+    configuration = AIConfiguration(
+        id="deepseek-legacy",
+        name="DeepSeek",
+        provider=AIConfigurationProvider.deepseek,
+        model="deepseek-flash",
+        base_url="https://api.deepseek.com",
+        vision_enabled=True,
+        response_format_mode=ResponseFormatMode.json_schema,
+    )
+
+    normalized = normalize_ai_configuration(configuration)
+
+    assert normalized.vision_enabled is False
+    assert normalized.response_format_mode == ResponseFormatMode.json_object
+    openai = _configuration(AIConfigurationProvider.openai, "gpt-5.6-terra")
+    assert normalize_ai_configuration(openai) is openai
+
+
+def test_openai_compatible_preset_preserves_deepseek_protection():
+    assert (
+        openai_compatible_preset(AIConfigurationProvider.deepseek)
+        == OpenAICompatiblePreset.deepseek
+    )
+    assert (
+        openai_compatible_preset(AIConfigurationProvider.openai)
+        == OpenAICompatiblePreset.openai
+    )
+    assert (
+        openai_compatible_preset(AIConfigurationProvider.kimi)
+        == OpenAICompatiblePreset.custom
+    )
 
 
 def test_openai_compatible_payload_only_accepts_capability_whitelist():

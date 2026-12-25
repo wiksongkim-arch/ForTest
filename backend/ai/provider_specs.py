@@ -12,8 +12,12 @@ from backend.settings.models import (
     AIConfiguration,
     AIConfigurationProvider,
     AIProtocol,
+    OpenAICompatiblePreset,
     ResponseFormatMode,
 )
+
+# 无推理强度/速度能力的厂商模型在任务信息中使用同一占位值，界面负责三语本地化。
+NOT_APPLICABLE = "不适用"
 
 
 @dataclass(frozen=True)
@@ -52,6 +56,11 @@ class ProviderSpec:
     default_model: str
     vision_enabled: bool
     response_format_mode: ResponseFormatMode = ResponseFormatMode.json_schema
+    # 声明厂商实际支持的响应格式，界面与保存层据此收敛旧版遗留配置。
+    response_format_modes: tuple[ResponseFormatMode, ...] = (
+        ResponseFormatMode.json_schema,
+        ResponseFormatMode.json_object,
+    )
     requires_api_key: bool = True
     documentation_url: str = ""
     capability_rules: tuple[ModelCapabilityRule, ...] = ()
@@ -63,6 +72,9 @@ class ProviderSpec:
         value["provider"] = self.provider.value
         value["protocol"] = self.protocol.value
         value["response_format_mode"] = self.response_format_mode.value
+        value["response_format_modes"] = [
+            item.value for item in self.response_format_modes
+        ]
         value["capability_rules"] = [
             rule.view() for rule in self.capability_rules
         ]
@@ -166,6 +178,7 @@ PROVIDER_SPECS = (
         "deepseek-flash",
         False,
         response_format_mode=ResponseFormatMode.json_object,
+        response_format_modes=(ResponseFormatMode.json_object,),
         documentation_url="https://api-docs.deepseek.com/",
         capability_rules=(
             ModelCapabilityRule(
@@ -260,6 +273,67 @@ def provider_model_capabilities(
     return PROVIDER_SPEC_BY_ID[provider].capabilities_for(model)
 
 
+def openai_compatible_preset(
+    provider: AIConfigurationProvider,
+) -> OpenAICompatiblePreset:
+    """把设置中心厂商标识映射为 OpenAI 兼容预设，保留 DeepSeek 专属保护。"""
+
+    if provider == AIConfigurationProvider.deepseek:
+        return OpenAICompatiblePreset.deepseek
+    if provider == AIConfigurationProvider.openai:
+        return OpenAICompatiblePreset.openai
+    return OpenAICompatiblePreset.custom
+
+
+def normalize_ai_configuration(
+    configuration: AIConfiguration,
+) -> AIConfiguration:
+    """将配置字段收敛到厂商公开支持范围，兼容旧版本迁移遗留的不兼容组合。"""
+
+    spec = PROVIDER_SPEC_BY_ID[configuration.provider]
+    updates: dict[str, object] = {}
+    # 文本专用厂商忽略旧配置中残留的图片开关，避免向接口发送图片消息。
+    if not spec.vision_enabled and configuration.vision_enabled:
+        updates["vision_enabled"] = False
+    # 仅支持单一响应格式的厂商不能沿用旧版 JSON Schema 设置。
+    if configuration.response_format_mode not in spec.response_format_modes:
+        updates["response_format_mode"] = spec.response_format_mode
+    return configuration.model_copy(update=updates) if updates else configuration
+
+
+def effective_model_capabilities(
+    configuration: AIConfiguration,
+) -> dict[str, str]:
+    """返回与真实请求同源的生效推理强度与推理速度，不支持的项为「不适用」。"""
+
+    capabilities = provider_model_capabilities(
+        configuration.provider,
+        configuration.model,
+    )
+    supported_efforts = tuple(capabilities["reasoning_efforts"])
+    supported_speeds = tuple(capabilities["inference_speeds"])
+    effort = NOT_APPLICABLE
+    if supported_efforts:
+        configured_effort = configuration.reasoning_effort.value
+        effort = (
+            configured_effort
+            if configured_effort in supported_efforts
+            else str(capabilities["default_reasoning_effort"])
+        )
+    speed = NOT_APPLICABLE
+    if supported_speeds:
+        configured_speed = configuration.inference_speed.value
+        speed = (
+            configured_speed
+            if configured_speed in supported_speeds
+            else str(capabilities["default_inference_speed"])
+        )
+    return {
+        "reasoning_effort": effort,
+        "inference_speed": speed,
+    }
+
+
 def openai_compatible_request_options(
     configuration: AIConfiguration,
 ) -> dict[str, object]:
@@ -271,13 +345,11 @@ def openai_compatible_request_options(
     )
     supported_efforts = tuple(capabilities["reasoning_efforts"])
     supported_speeds = tuple(capabilities["inference_speeds"])
-    effort = configuration.reasoning_effort.value
-    speed = configuration.inference_speed.value
+    effective = effective_model_capabilities(configuration)
     options: dict[str, object] = {}
 
     if supported_efforts:
-        if effort not in supported_efforts:
-            effort = str(capabilities["default_reasoning_effort"])
+        effort = effective["reasoning_effort"]
         if configuration.provider == AIConfigurationProvider.qwen:
             if effort == "none":
                 options["enable_thinking"] = False
@@ -294,8 +366,7 @@ def openai_compatible_request_options(
             options["reasoning_effort"] = effort
 
     if supported_speeds:
-        if speed not in supported_speeds:
-            speed = str(capabilities["default_inference_speed"])
+        speed = effective["inference_speed"]
         if configuration.provider == AIConfigurationProvider.doubao:
             options["service_tier"] = (
                 "auto" if speed == "fast" else "default"

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from filelock import FileLock
 
+from backend.ai.provider_specs import normalize_ai_configuration
 from backend.settings.defaults import DEFAULT_PROMPTS, default_settings
 from backend.settings.models import (
     AIConfiguration,
@@ -178,6 +179,8 @@ def _migrate_v2_to_v3(payload: dict) -> dict:
                 updated_at=migrated_at,
             ),
         ]
+        # 旧版 OpenAI 兼容预设迁移为 DeepSeek 时收敛到纯文本与 json_object。
+        configurations[-1] = normalize_ai_configuration(configurations[-1])
         raw_ai["configurations"] = [
             item.model_dump(mode="json") for item in configurations
         ]

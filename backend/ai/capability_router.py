@@ -11,7 +11,12 @@ from typing import Any, Callable
 from backend.ai.base import ProviderUnavailableError
 from backend.ai.codex_provider import CodexProvider
 from backend.ai.openai_compatible_provider import OpenAICompatibleProvider
-from backend.ai.provider_specs import openai_compatible_request_options
+from backend.ai.provider_specs import (
+    PROVIDER_SPEC_BY_ID,
+    normalize_ai_configuration,
+    openai_compatible_preset,
+    openai_compatible_request_options,
+)
 from backend.ai.structured_clients import (
     AnthropicStructuredClient,
     GeminiStructuredClient,
@@ -34,7 +39,6 @@ from backend.settings.models import (
     CodexRuntime,
     CodexSettings,
     ModelSelectionMode,
-    OpenAICompatiblePreset,
     OpenAICompatibleSettings,
     ProviderName,
     SettingsSnapshot,
@@ -168,7 +172,11 @@ class CapabilityRouterProvider:
         *,
         require_vision: bool,
     ) -> bool:
-        if require_vision and not configuration.vision_enabled:
+        # 文本专用厂商模型（如 DeepSeek）即使旧配置残留图片开关也不能进入图片步骤。
+        if require_vision and (
+            not configuration.vision_enabled
+            or not PROVIDER_SPEC_BY_ID[configuration.provider].vision_enabled
+        ):
             return False
         if configuration.requires_api_key() and not self.snapshot.secrets.reveal_ai_configuration(configuration.id):
             return False
@@ -315,19 +323,21 @@ class CapabilityRouterProvider:
             return AnthropicStructuredClient(configuration, api_key)
         if configuration.protocol == AIProtocol.gemini:
             return GeminiStructuredClient(configuration, api_key)
+        # 兼容旧版迁移遗留的 JSON Schema 或图片开关，确保发送给厂商的参数与官方能力一致。
+        effective = normalize_ai_configuration(configuration)
         provider = OpenAICompatibleProvider(
             OpenAICompatibleSettings(
-                preset=OpenAICompatiblePreset.custom,
-                base_url=configuration.base_url,
-                model=configuration.model,
-                response_format_mode=configuration.response_format_mode,
-                timeout_seconds=min(configuration.timeout_seconds, 900),
-                vision_enabled=configuration.vision_enabled,
+                preset=openai_compatible_preset(effective.provider),
+                base_url=effective.base_url,
+                model=effective.model,
+                response_format_mode=effective.response_format_mode,
+                timeout_seconds=min(effective.timeout_seconds, 900),
+                vision_enabled=effective.vision_enabled,
             ),
             api_key,
-            request_options=openai_compatible_request_options(configuration),
+            request_options=openai_compatible_request_options(effective),
         )
-        provider.name = ProviderName(configuration.provider.value)
+        provider.name = ProviderName(effective.provider.value)
         return provider
 
     def _discard_client(self, configuration_id: str) -> None:

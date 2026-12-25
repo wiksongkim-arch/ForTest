@@ -16,8 +16,10 @@ from backend.settings.models import (
     AIConfigurationProvider,
     ModelSelectionMode,
     ModelSelectionPolicy,
+    OpenAICompatiblePreset,
     ProviderName,
     ResolvedSecrets,
+    ResponseFormatMode,
     SettingsSnapshot,
 )
 
@@ -267,3 +269,77 @@ def test_image_stage_skips_text_only_configuration(tmp_path: Path):
     assert result.evidence[0].stage == "image_analysis"
     assert result.evidence[0].configuration_id == vision.id
     assert (text_only.id, "image_analysis", True) not in calls
+
+
+def test_capability_router_builds_deepseek_client_with_preset_and_request_options():
+    """能力路由必须沿用 DeepSeek 预设，避免以 custom 发送不兼容参数。"""
+
+    configuration = AIConfiguration(
+        id="deepseek",
+        name="DeepSeek",
+        provider=AIConfigurationProvider.deepseek,
+        model="deepseek-flash",
+        base_url="https://api.deepseek.com",
+        # 模拟旧版遗留的不兼容组合：应被收敛为 json_object + 纯文本。
+        vision_enabled=True,
+        response_format_mode=ResponseFormatMode.json_schema,
+        reasoning_effort="max",
+    )
+    router = CapabilityRouterProvider(_snapshot((configuration,)))
+    provider = None
+    try:
+        provider = router._create_client(configuration, "synthetic-key")
+        payload = provider._payload(
+            "component_matching",
+            [{"role": "user", "content": "ping"}],
+            {"type": "object", "properties": {}},
+        )
+    finally:
+        if provider is not None:
+            provider.close()
+        router.close()
+
+    assert provider._preset == OpenAICompatiblePreset.deepseek
+    assert provider._vision_enabled is False
+    assert payload["response_format"] == {"type": "json_object"}
+    assert payload["thinking"] == {"type": "enabled"}
+    assert payload["reasoning_effort"] == "max"
+
+
+def test_text_only_provider_skips_legacy_vision_flag_for_image_stage(tmp_path: Path):
+    """旧配置残留的 vision_enabled=True 不能让 DeepSeek 进入图片理解步骤。"""
+
+    legacy_deepseek = AIConfiguration(
+        id="deepseek-legacy",
+        name="DeepSeek 旧配置",
+        provider=AIConfigurationProvider.deepseek,
+        model="deepseek-flash",
+        base_url="https://api.deepseek.com",
+        vision_enabled=True,
+    )
+    vision = _configuration(
+        "vision",
+        "视觉",
+        AIConfigurationProvider.openai,
+        vision=True,
+    )
+    calls = []
+    router = CapabilityRouterProvider(
+        _snapshot((legacy_deepseek, vision)),
+        client_factory=lambda configuration, _key: FakeStageClient(
+            configuration,
+            set(),
+            calls,
+        ),
+    )
+
+    try:
+        result = router.process_section(
+            _request(images=(tmp_path / "screen.png",))
+        )
+    finally:
+        router.close()
+
+    assert result.evidence[0].stage == "image_analysis"
+    assert result.evidence[0].configuration_id == vision.id
+    assert (legacy_deepseek.id, "image_analysis", True) not in calls

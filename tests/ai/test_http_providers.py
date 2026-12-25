@@ -1560,6 +1560,40 @@ class HttpProviderVisionPromptTests(unittest.TestCase):
             provider.process_section(make_section_request())
         session.post.assert_not_called()
 
+        # 能力路由使用的单阶段入口同样必须在联网前拒绝不支持的格式。
+        with self.assertRaises(ProviderUnavailableError):
+            provider.run_structured_stage(
+                "component_matching",
+                "Return JSON.",
+                "Return an empty matched_components array.",
+                COMPONENT_OUTPUT_SCHEMA,
+            )
+        session.post.assert_not_called()
+
+    def test_deepseek_structured_stage_never_sends_images_even_if_flag_is_true(self):
+        session = Mock()
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleSettings(
+                preset=OpenAICompatiblePreset.deepseek,
+                base_url="https://api.deepseek.com",
+                model="deepseek-flash",
+                response_format_mode=ResponseFormatMode.json_object,
+                vision_enabled=True,
+            ),
+            "secret",
+            session=session,
+        )
+
+        with self.assertRaises(ProviderUnavailableError):
+            provider.run_structured_stage(
+                "image_analysis",
+                "Analyze the image.",
+                "Describe the screenshot.",
+                IMAGE_OUTPUT_SCHEMA,
+                images=(Path("C:/private/must-not-be-read.png"),),
+            )
+        session.post.assert_not_called()
+
     def test_deepseek_preset_never_sends_images_even_if_flag_is_true(self):
         session = Mock()
         session.post.side_effect = [

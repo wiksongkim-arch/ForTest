@@ -293,8 +293,13 @@ class OpenAICompatibleProvider(HTTPProvider):
         """供能力路由器执行一个真实步骤，避免重复运行整段流水线。"""
 
         self._require_ready()
+        # 与整段流水线保持同一保护：DeepSeek 仅支持 json_object，且始终按纯文本处理。
+        if self._has_unsupported_capability_selection():
+            raise ProviderUnavailableError(
+                f"{self.name.value} response format is not supported."
+            )
         if images:
-            if not self._vision_enabled:
+            if not self._vision_enabled or self._preset == OpenAICompatiblePreset.deepseek:
                 raise ProviderUnavailableError(
                     f"{self.name.value} vision is disabled."
                 )

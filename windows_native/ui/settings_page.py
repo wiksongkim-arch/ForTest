@@ -300,9 +300,10 @@ class AIConfigurationDialog(QDialog):
             # retain their shorter generic default.
             self.timeout.setValue(900 if is_codex else 300)
             self.vision.setChecked(bool(spec.get("vision_enabled")))
-            _set_combo(
-                self.response_format,
-                str(spec.get("response_format_mode") or "json_schema"),
+            # 新建配置切换厂商时恢复该厂商的完整响应格式选项与默认值。
+            self._populate_response_formats(
+                spec,
+                preferred=str(spec.get("response_format_mode") or "json_schema"),
             )
         self._sync_cli_source()
         self._sync_capabilities()
@@ -437,6 +438,67 @@ class AIConfigurationDialog(QDialog):
         _set_combo(combo, wanted)
         combo.blockSignals(False)
 
+    def _capability_defaults(self) -> tuple[str, str]:
+        """返回当前模型公开能力的默认档位，隐藏字段不得沿用其它厂商的旧值。"""
+
+        rule = self._capability_rule(
+            self._current_spec(),
+            self._current_model_id(),
+        )
+        return (
+            str(rule.get("default_reasoning_effort") or "high"),
+            str(rule.get("default_inference_speed") or "standard"),
+        )
+
+    def _populate_response_formats(
+        self,
+        spec: dict[str, Any],
+        *,
+        preferred: str = "",
+    ) -> None:
+        """按厂商声明重建响应格式选项，单一格式时锁定控件避免误选。"""
+
+        available = [
+            str(item)
+            for item in (spec.get("response_format_modes") or [])
+            if str(item) in {"json_schema", "json_object"}
+        ]
+        if not available:
+            available = ["json_schema", "json_object"]
+        default_format = str(spec.get("response_format_mode") or available[0])
+        current_format = preferred or str(self.response_format.currentData() or "")
+        wanted = current_format if current_format in available else default_format
+        if wanted not in available:
+            wanted = available[0]
+        self.response_format.blockSignals(True)
+        self.response_format.clear()
+        for value in available:
+            self.response_format.addItem(
+                "JSON Schema" if value == "json_schema" else "JSON Object",
+                value,
+            )
+        _set_combo(self.response_format, wanted)
+        self.response_format.blockSignals(False)
+        locked = len(available) == 1
+        self.response_format.setEnabled(not locked)
+        self.response_format.setToolTip(
+            tr("该厂商模型仅支持此响应格式") if locked else ""
+        )
+
+    def _sync_provider_constraints(self, spec: dict[str, Any]) -> None:
+        """按厂商公开能力锁定文本开关与响应格式，兼容旧版遗留的不兼容值。"""
+
+        if spec.get("provider") == "codex":
+            return
+        vision_supported = bool(spec.get("vision_enabled", True))
+        self.vision.setEnabled(vision_supported)
+        if not vision_supported:
+            self.vision.setChecked(False)
+        self.vision.setToolTip(
+            "" if vision_supported else tr("该厂商模型仅支持文本输入")
+        )
+        self._populate_response_formats(spec)
+
     def _sync_capabilities(self, _text: str = "") -> None:
         if self._cloud_model_ids:
             self.form_status.setText(tr(
@@ -445,8 +507,9 @@ class AIConfigurationDialog(QDialog):
                 else "已刷新 {count} 个模型。当前 ID 不在目录中，可下拉选择或保留手填值。",
                 count=len(self._cloud_model_ids),
             ))
+        spec = self._current_spec()
         rule = self._capability_rule(
-            self._current_spec(),
+            spec,
             self._current_model_id(),
         )
         efforts = [str(item) for item in rule.get("reasoning_efforts") or []]
@@ -469,6 +532,7 @@ class AIConfigurationDialog(QDialog):
         )
         self.form.setRowVisible(self.reasoning, bool(efforts))
         self.form.setRowVisible(self.speed, bool(speeds))
+        self._sync_provider_constraints(spec)
 
     def apply_runtime_catalog(
         self,
@@ -647,6 +711,7 @@ class AIConfigurationDialog(QDialog):
         self.accept()
 
     def payload(self) -> dict[str, Any]:
+        default_effort, default_speed = self._capability_defaults()
         return {
             "id": self.configuration.get("id"),
             "name": self.name.text().strip(),
@@ -655,17 +720,14 @@ class AIConfigurationDialog(QDialog):
             "base_url": self.base_url.text().strip(),
             "timeout_seconds": self.timeout.value(),
             "vision_enabled": self.vision.isChecked(),
-            "response_format_mode": str(self.response_format.currentData()),
-            "reasoning_effort": str(
-                self.reasoning.currentData()
-                or self.configuration.get("reasoning_effort")
-                or "high"
+            "response_format_mode": str(
+                self.response_format.currentData()
+                or self.configuration.get("response_format_mode")
+                or "json_schema"
             ),
-            "inference_speed": str(
-                self.speed.currentData()
-                or self.configuration.get("inference_speed")
-                or "standard"
-            ),
+            # 隐藏的推理字段提交当前模型的默认档位，不能沿用旧厂商残留值。
+            "reasoning_effort": str(self.reasoning.currentData() or default_effort),
+            "inference_speed": str(self.speed.currentData() or default_speed),
             "max_concurrency": self.max_concurrency.value(),
             "codex_cli_source": str(self.cli_source.currentData()),
             "codex_cli_version": str(self.cli_version.currentData() or "bundled"),

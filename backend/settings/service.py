@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
 
+from backend.ai.provider_specs import normalize_ai_configuration
 from backend.settings.models import (
     AIConfiguration,
     AIConfigurationStatus,
@@ -681,7 +682,10 @@ class SettingsService:
     ) -> AppSettings:
         """原子新增/编辑配置，并在失败时恢复原密钥。"""
 
-        candidate = AIConfiguration.model_validate(configuration.model_dump())
+        # 保存前收敛厂商不支持的组合（如 DeepSeek 的 JSON Schema/图片开关）。
+        candidate = normalize_ai_configuration(
+            AIConfiguration.model_validate(configuration.model_dump())
+        )
         if candidate.requires_api_key():
             try:
                 validate_ai_base_url(candidate.base_url)
@@ -949,9 +953,11 @@ class SettingsService:
                     raise SettingsValidationError("模型策略包含已删除或不存在的配置")
                 if not self.ai_configuration_is_complete(configuration):
                     raise SettingsValidationError("模型策略只能选择已完成的 AI 配置")
+                # 同时校验厂商能力与配置开关，防止旧版遗留的图片开关绕过文本专用约束。
+                effective = normalize_ai_configuration(configuration)
                 if (
                     normalized_stage == "image_understanding"
-                    and not configuration.vision_enabled
+                    and not effective.vision_enabled
                 ):
                     raise SettingsValidationError("图片理解步骤只能选择视觉模型")
             policies = current.ai.test_case_policies.model_copy(

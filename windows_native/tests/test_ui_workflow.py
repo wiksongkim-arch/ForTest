@@ -2627,6 +2627,136 @@ def test_model_values_are_localized_in_details_and_logs(workflow, app: QApplicat
     logs.close()
 
 
+def test_model_info_and_not_applicable_are_localized_in_all_languages(app):
+    from windows_native.i18n import set_language, tr
+    from windows_native.ui.task_widgets import (
+        localized_log_message,
+        localized_model_value,
+    )
+
+    task = copy.deepcopy(LIVE_TASK)
+    task["model_info"] = {
+        "model_name": "按配置顺序",
+        "model_version": "deepseek-flash → gpt-5.6-luna",
+        "reasoning_effort": "不适用",
+        "inference_speed": "不适用",
+        "runtime": "能力路由",
+    }
+    task["logs"] = [
+        "模型信息：按配置顺序 / deepseek-flash → gpt-5.6-luna",
+        "推理强度：不适用",
+        "推理速度：不适用",
+        "运行方式：能力路由",
+    ]
+    try:
+        set_language("en_US")
+        assert localized_model_value("reasoning", "不适用") == "Not applicable"
+        assert localized_model_value("speed", "不适用") == "Not applicable"
+        assert localized_model_value("name", "按配置顺序") == "Configuration Order"
+        assert localized_model_value("runtime", "能力路由") == "Capability routing"
+        assert localized_log_message(
+            "模型信息：按配置顺序 / deepseek-flash → gpt-5.6-luna"
+        ) == "Model info: Configuration Order / deepseek-flash → gpt-5.6-luna"
+        assert localized_log_message("推理强度：不适用") == (
+            "Reasoning Effort: Not applicable"
+        )
+        assert localized_log_message("推理速度：不适用") == (
+            "Inference Speed: Not applicable"
+        )
+        assert localized_log_message("运行方式：能力路由") == (
+            "Runtime: Capability routing"
+        )
+        assert tr("该厂商模型仅支持文本输入") == (
+            "This provider only supports text input"
+        )
+        details = TaskDetailsDialog(task, None)
+        details_text = "\n".join(
+            label.text() for label in details.findChildren(QLabel)
+        )
+        assert "Model: Configuration Order" in details_text
+        assert "Reasoning Effort: Not applicable" in details_text
+        assert "Inference Speed: Not applicable" in details_text
+        assert "Runtime: Capability routing" in details_text
+        for forbidden in ("不适用", "按配置顺序", "能力路由", "推理强度", "推理速度"):
+            assert forbidden not in details_text
+        details.close()
+
+        set_language("zh_TW")
+        assert localized_model_value("reasoning", "不适用") == "不適用"
+        assert localized_log_message(
+            "模型信息：按配置顺序 / deepseek-flash → gpt-5.6-luna"
+        ) == "模型資訊：按設定順序 / deepseek-flash → gpt-5.6-luna"
+        assert localized_log_message("推理速度：不适用") == "推理速度：不適用"
+        assert localized_model_value("runtime", "能力路由") == "能力路由"
+    finally:
+        set_language("zh_CN")
+
+
+def test_deepseek_editor_locks_text_only_and_json_object_options(app):
+    dialog = AIConfigurationDialog(
+        provider_specs_view(),
+        {},
+        {
+            "id": "deepseek",
+            "name": "DeepSeek",
+            "provider": "deepseek",
+            "model": "deepseek-flash",
+            "base_url": "https://api.deepseek.com",
+            "reasoning_effort": "max",
+            # 旧版遗留的不兼容组合应在弹窗中收敛为安全值。
+            "inference_speed": "fast",
+            "vision_enabled": True,
+            "response_format_mode": "json_schema",
+            "secret_status": {"configured": True},
+        },
+    )
+    try:
+        assert [
+            dialog.reasoning.itemData(index)
+            for index in range(dialog.reasoning.count())
+        ] == ["high", "max"]
+        assert dialog.reasoning.currentData() == "max"
+        assert dialog.speed.isHidden()
+        assert dialog.vision.isChecked() is False
+        assert dialog.vision.isEnabled() is False
+        assert [
+            dialog.response_format.itemData(index)
+            for index in range(dialog.response_format.count())
+        ] == ["json_object"]
+        assert dialog.response_format.currentData() == "json_object"
+        assert dialog.response_format.isEnabled() is False
+        payload = dialog.payload()
+        assert payload["reasoning_effort"] == "max"
+        assert payload["inference_speed"] == "standard"
+        assert payload["vision_enabled"] is False
+        assert payload["response_format_mode"] == "json_object"
+    finally:
+        dialog.close()
+
+
+def test_switching_from_deepseek_restores_cloud_editor_options(app):
+    dialog = AIConfigurationDialog(provider_specs_view(), {})
+    try:
+        dialog.provider.setCurrentIndex(dialog.provider.findData("deepseek"))
+        assert dialog.vision.isEnabled() is False
+        assert dialog.response_format.count() == 1
+        assert dialog.response_format.isEnabled() is False
+
+        dialog.provider.setCurrentIndex(dialog.provider.findData("openai"))
+        assert dialog.vision.isEnabled() is True
+        assert dialog.vision.isChecked() is True
+        assert [
+            dialog.response_format.itemData(index)
+            for index in range(dialog.response_format.count())
+        ] == ["json_schema", "json_object"]
+        assert dialog.response_format.currentData() == "json_schema"
+        assert dialog.response_format.isEnabled() is True
+        assert dialog.payload()["vision_enabled"] is True
+        assert dialog.payload()["response_format_mode"] == "json_schema"
+    finally:
+        dialog.close()
+
+
 def test_combo_and_tabs_ignore_mouse_wheel(workflow):
     window, _service, _manager, _theme = workflow
 

@@ -63,9 +63,12 @@ _PARTIAL_IMAGE_LOG = re.compile(
 
 
 def localized_model_value(kind: str, value: object) -> str:
-    """把持久化枚举翻译为与 AI 配置页完全一致的显示文案。"""
+    """把持久化枚举、策略名与运行方式翻译为与 AI 配置页一致的显示文案。"""
 
     normalized = str(value or "").strip()
+    if kind in {"name", "runtime"}:
+        # 策略名和运行方式是固定词表；未知值保留原文，避免误翻译模型 ID。
+        return tr(normalized) if normalized else tr("未知")
     catalog = _REASONING_LABELS if kind == "reasoning" else _SPEED_LABELS
     return tr(catalog.get(normalized, normalized or "不适用"))
 
@@ -74,6 +77,21 @@ def localized_log_message(message: object) -> str:
     """显示时翻译模型日志值，不修改历史任务的原始持久化数据。"""
 
     text = str(message or "")
+    if text.startswith("模型信息："):
+        payload_text = text.split("：", 1)[1]
+        name, separator, version = payload_text.partition(" / ")
+        if separator:
+            return tr(
+                "模型信息：{name} / {version}",
+                name=localized_model_value("name", name),
+                version=version,
+            )
+        return tr("模型信息：{value}", value=payload_text)
+    if text.startswith("运行方式："):
+        return tr(
+            "运行方式：{value}",
+            value=localized_model_value("runtime", text.split("：", 1)[1]),
+        )
     if text.startswith("推理强度："):
         return tr(
             "推理强度：{value}",
@@ -318,8 +336,16 @@ class TaskDetailsDialog(QDialog):
         if model:
             lines.extend(
                 [
-                    tr("模型名称：{value}", value=model.get("model_name") or tr("未知")),
-                    tr("具体模型版本：{value}", value=model.get("model_version") or tr("未知")),
+                    tr(
+                        "模型名称：{value}",
+                        value=localized_model_value(
+                            "name", model.get("model_name") or "未知"
+                        ),
+                    ),
+                    tr(
+                        "具体模型版本：{value}",
+                        value=model.get("model_version") or tr("未知"),
+                    ),
                     tr(
                         "推理强度：{value}",
                         value=localized_model_value(
@@ -332,7 +358,12 @@ class TaskDetailsDialog(QDialog):
                             "speed", model.get("inference_speed")
                         ),
                     ),
-                    tr("运行方式：{value}", value=model.get("runtime") or tr("未知")),
+                    tr(
+                        "运行方式：{value}",
+                        value=localized_model_value(
+                            "runtime", model.get("runtime") or "未知"
+                        ),
+                    ),
                 ]
             )
         lines.append(formatted_elapsed(task))

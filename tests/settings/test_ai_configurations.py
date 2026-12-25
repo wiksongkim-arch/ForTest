@@ -16,6 +16,7 @@ from backend.settings.models import (
     AIConfigurationProvider,
     ModelSelectionMode,
     ModelSelectionPolicy,
+    ResponseFormatMode,
 )
 from backend.settings.secrets import MemorySecretStore
 from backend.settings.service import (
@@ -258,6 +259,119 @@ def test_stage_policy_only_accepts_complete_capability_matching_configs(tmp_path
         assert "视觉模型" in str(exc)
     else:
         raise AssertionError("纯文本模型不应进入图片理解策略")
+
+
+def test_saving_deepseek_configuration_normalizes_to_text_only_json_object(
+    tmp_path: Path,
+):
+    from backend.api.settings_routes import ai_configuration_view
+
+    service, _secrets = _service(tmp_path)
+    configuration = AIConfiguration(
+        id="deepseek",
+        name="DeepSeek",
+        provider=AIConfigurationProvider.deepseek,
+        model="deepseek-flash",
+        base_url="https://api.deepseek.com",
+        vision_enabled=True,
+        response_format_mode=ResponseFormatMode.json_schema,
+        reasoning_effort="max",
+    )
+
+    service.save_ai_configuration(configuration, api_key="synthetic-deepseek")
+
+    saved = next(
+        item
+        for item in service.load().ai.configurations
+        if item.id == configuration.id
+    )
+    assert saved.vision_enabled is False
+    assert saved.response_format_mode == ResponseFormatMode.json_object
+    assert saved.reasoning_effort.value == "max"
+    view = ai_configuration_view(service, saved)
+    assert view["vision_enabled"] is False
+    assert view["response_format_mode"] == "json_object"
+
+
+def test_legacy_deepseek_flags_are_ignored_by_view_and_image_policy(
+    tmp_path: Path,
+):
+    """历史配置文件里残留的 vision/json_schema 不能进入图片理解策略。"""
+
+    from backend.api.settings_routes import ai_configuration_view
+
+    service, secrets = _service(tmp_path)
+    legacy = AIConfiguration(
+        id="deepseek-legacy",
+        name="DeepSeek 旧配置",
+        provider=AIConfigurationProvider.deepseek,
+        model="deepseek-flash",
+        base_url="https://api.deepseek.com",
+        vision_enabled=True,
+        response_format_mode=ResponseFormatMode.json_schema,
+    )
+    secrets.set(ai_configuration_secret_name(legacy.id), "synthetic-deepseek")
+    current = service.load()
+    service.repository.save(
+        current.model_copy(
+            update={
+                "ai": current.ai.model_copy(
+                    update={"configurations": (legacy,)}
+                )
+            }
+        )
+    )
+
+    view = ai_configuration_view(service, legacy)
+    assert view["vision_enabled"] is False
+    assert view["response_format_mode"] == "json_object"
+
+    image_policy = ModelSelectionPolicy(
+        mode=ModelSelectionMode.custom,
+        configuration_ids=(legacy.id,),
+    )
+    try:
+        service.save_test_case_model_policy("image_understanding", image_policy)
+    except SettingsValidationError as exc:
+        assert "视觉模型" in str(exc)
+    else:
+        raise AssertionError("文本专用厂商不能进入图片理解策略")
+
+    # 文本步骤仍可使用这条旧配置，并由保存层保留原有密钥绑定。
+    service.save_test_case_model_policy("case_generation", image_policy)
+    assert service.load().ai.test_case_policies.case_generation.configuration_ids == (
+        legacy.id,
+    )
+
+
+def test_v2_deepseek_migration_normalizes_text_only_and_json_object(tmp_path: Path):
+    payload = default_settings().model_dump(mode="json")
+    payload["schema_version"] = 2
+    payload["ai"].pop("configurations")
+    payload["ai"].pop("test_case_policies")
+    payload["ai"]["openai_compatible"].update(
+        {
+            "preset": "deepseek",
+            "base_url": "https://api.deepseek.com",
+            "model": "deepseek-flash",
+            "vision_enabled": True,
+            "response_format_mode": "json_schema",
+        }
+    )
+    (tmp_path / "settings.json").write_text(
+        json.dumps(payload),
+        encoding="utf-8",
+    )
+    service, _secrets = _service(tmp_path)
+
+    migrated = next(
+        item
+        for item in service.load().ai.configurations
+        if item.provider == AIConfigurationProvider.deepseek
+    )
+
+    assert migrated.vision_enabled is False
+    assert migrated.response_format_mode == ResponseFormatMode.json_object
 
 
 def test_legacy_configuration_can_load_and_be_repaired_without_rebinding_key(tmp_path):

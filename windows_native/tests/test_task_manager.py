@@ -288,6 +288,30 @@ def test_model_metadata_timestamped_logs_and_timing_are_persisted(setup_manager)
     assert manager.get_task(task["task_id"])["finished_at"]
 
 
+def test_model_log_lines_default_to_not_applicable_for_missing_capabilities():
+    lines = TaskManager._model_log_lines(
+        {
+            "model_name": "按配置顺序",
+            "model_version": "deepseek-flash",
+            "reasoning_effort": "不适用",
+            "inference_speed": "不适用",
+            "runtime": "能力路由",
+        }
+    )
+
+    assert lines == [
+        "模型信息：按配置顺序 / deepseek-flash",
+        "推理强度：不适用",
+        "推理速度：不适用",
+        "运行方式：能力路由",
+    ]
+    # 缺字段时也不能退回误导性的标准速度占位。
+    fallback = TaskManager._model_log_lines(
+        {"model_name": "x", "model_version": "y"}
+    )
+    assert fallback[1:3] == ["推理强度：不适用", "推理速度：不适用"]
+
+
 def test_terminal_backend_log_times_are_preserved(setup_manager):
     """终态批量回传日志时，应使用每行自带时间而不是统一完成时间。"""
 

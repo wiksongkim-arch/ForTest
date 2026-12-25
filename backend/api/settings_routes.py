@@ -18,6 +18,7 @@ from backend.ai.base import ProviderUnavailableError
 from backend.ai.model_catalog import list_provider_models
 from backend.ai.provider_specs import (
     PROVIDER_SPEC_BY_ID,
+    normalize_ai_configuration,
     provider_specs_view,
 )
 from backend.ai.registry import ProviderRegistry, build_provider_registry
@@ -333,6 +334,8 @@ def ai_configuration_view(
     service: SettingsService,
     configuration: AIConfiguration,
 ) -> dict:
+    # 视图展示与实际运行一致的厂商约束，旧版遗留的不兼容值不改写原始文件。
+    configuration = normalize_ai_configuration(configuration)
     spec = PROVIDER_SPEC_BY_ID[configuration.provider]
     # 完整性和掩码共享同一次凭据状态查询，防止列表刷新过程中显示不一致。
     status = (
