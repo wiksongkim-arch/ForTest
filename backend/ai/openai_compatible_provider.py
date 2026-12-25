@@ -74,11 +74,17 @@ def _schema_instruction(schema: dict[str, Any]) -> str:
     )
 
 
+def _schema_instruction_key(schema: dict[str, Any]) -> str:
+    """按实际序列化文本生成缓存键，保证字段顺序不同的等价结构不会被缓存串用。"""
+
+    return json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+
+
 # 仅复用内置公开结构生成的说明文字；调用者传入的任意结构都不写入缓存。
-_PUBLIC_INSTRUCTIONS = tuple(
-    (deepcopy(schema), _schema_instruction(schema))
+_PUBLIC_INSTRUCTIONS = {
+    _schema_instruction_key(schema): _schema_instruction(schema)
     for schema in (CASE_OUTPUT_SCHEMA, COMPONENT_OUTPUT_SCHEMA, IMAGE_OUTPUT_SCHEMA)
-)
+}
 
 
 def _append_instruction(messages: list[dict[str, Any]], instruction: str) -> None:
@@ -463,7 +469,8 @@ class OpenAICompatibleProvider(HTTPProvider):
         schema: dict[str, Any],
     ) -> list[dict[str, Any]]:
         prepared = deepcopy(messages)
-        instruction = next((text for public, text in _PUBLIC_INSTRUCTIONS if schema == public), None)
+        # 仅在序列化文本与内置结构完全一致时复用，连字段顺序也保持与非 Fast 版一致。
+        instruction = _PUBLIC_INSTRUCTIONS.get(_schema_instruction_key(schema))
         if instruction is None:
             instruction = _schema_instruction(schema)
         _append_instruction(prepared, instruction)
