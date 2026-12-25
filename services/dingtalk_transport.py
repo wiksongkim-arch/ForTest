@@ -9,6 +9,7 @@ from typing import Any
 
 import requests
 
+from backend.security.redaction import redact_text
 from backend.security.url_validation import MCPURLValidationError, normalize_https_mcp_url
 from services.dingtalk_config import is_dingtalk_gateway
 
@@ -25,6 +26,43 @@ class DingTalkMCPError(RuntimeError):
 
 class _RequiresHandshake(Exception):
     """仅在无副作用的目录探测明确不兼容时发起旧协议握手。"""
+
+
+def _error_object_detail(error: object) -> str:
+    """提取并脱敏网关 JSON-RPC 错误码与说明，禁止回显地址、密钥或超长响应。"""
+
+    parts: list[str] = []
+    if isinstance(error, dict):
+        code = error.get("code")
+        if isinstance(code, (int, str)) and not isinstance(code, bool):
+            parts.append(redact_text(str(code).strip())[:32])
+        message = error.get("message")
+        if isinstance(message, str) and message.strip():
+            parts.append(redact_text(message.strip())[:300])
+    elif isinstance(error, str) and error.strip():
+        parts.append(redact_text(error.strip())[:300])
+    return "：".join(part for part in parts if part)
+
+
+def _response_error_detail(response: requests.Response) -> str:
+    """安全解析非 2xx 网关响应，保留可用于定位的真实错误码与说明。"""
+
+    try:
+        payload = response.json()
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    detail = _error_object_detail(payload.get("error"))
+    # 兼容直接返回 errorCode/errorMsg 的网关错误结构，限制长度并统一脱敏。
+    extra_parts: list[str] = []
+    for key, limit in (("errorCode", 32), ("errorMsg", 300)):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            extra_parts.append(redact_text(value.strip())[:limit])
+    if extra_parts and not detail:
+        detail = "：".join(extra_parts)
+    return detail
 
 
 def _event_result(response: requests.Response, request_id: int, deadline: float) -> dict:
@@ -112,8 +150,16 @@ class DingTalkMCPTransport:
                         v in error.get("data", {}).get("supported", []) for v in _LEGACY_VERSIONS
                     ):
                         raise _RequiresHandshake
+                status_code = getattr(response, "status_code", None)
+                if isinstance(status_code, int) and status_code >= 400:
+                    # 网关混合节点可能返回 HTTP 400 / JSON-RPC 错误；透出脱敏后的真实原因。
+                    detail = _response_error_detail(response)
+                    suffix = f"：{detail}" if detail else ""
+                    raise DingTalkMCPError(
+                        f"MCP 服务返回错误（HTTP {status_code}）{suffix}"
+                    )
                 response.raise_for_status()
-                if isinstance(response.status_code, int) and not 200 <= response.status_code < 300:
+                if isinstance(status_code, int) and not 200 <= status_code < 300:
                     raise DingTalkMCPError("MCP 服务返回错误")
                 if notify:
                     return {}
@@ -138,7 +184,9 @@ class DingTalkMCPTransport:
             if self._probe and method == "tools/list" and isinstance(body["error"], dict):
                 if body["error"].get("code") in (-32600, -32602, -32002):
                     raise _RequiresHandshake
-            raise DingTalkMCPError("MCP 服务返回错误")
+            detail = _error_object_detail(body.get("error"))
+            suffix = f"：{detail}" if detail else ""
+            raise DingTalkMCPError(f"MCP 服务返回错误{suffix}")
         result = body.get("result")
         if not isinstance(result, dict):
             raise DingTalkMCPError("MCP result 格式无效")
