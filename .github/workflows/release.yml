@@ -6,7 +6,7 @@ on:
       tag:
         description: Existing annotated tag (v… or fast-v…)
         required: true
-        default: fast-v0.2.21.261225002
+        default: fast-v0.2.21.261225003
         type: string
 
 # 发布流程仅在发布步骤使用 GitHub 短期令牌，不保存长期凭据。
@@ -166,6 +166,8 @@ jobs:
           ## Highlights
 
           - Surface redacted DingTalk gateway error codes in document connection tests, template loading and output writing instead of reporting empty worksheets.
+          - Surface redacted MCP HTTP status and gateway JSON-RPC error details when DingTalk requests fail, so output failures show the real cause instead of only an exception type.
+          - Align Fast test case generation with the standard ForTest edition and lock the behavior with golden regressions for sections, prompts, model requests, validation, retries, templates, and Excel output.
           - Use the protocol version consistently supported by DingTalk gateway nodes to avoid intermittent HTTP 400 errors in connection tests and template loading.
           - Refresh deployment and generation lists without copying every historical log. Full details remain available.
           - Skip unchanged files in the idle deployment scheduler and detect task updates from other instances.
