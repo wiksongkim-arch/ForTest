@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import logging
 import os
 import re
 import time
@@ -19,11 +20,17 @@ from filelock import FileLock
 
 from backend.ai.types import TEST_CASE_FIELDS
 from backend.security.redaction import redact_text
-from services.dingtalk_mcp import DingTalkMCPError, DingTalkMCPService, extract_node_id
+from services.dingtalk_mcp import (
+    DingTalkMCPError,
+    DingTalkMCPService,
+    extract_node_id,
+    is_retryable_dingtalk_error,
+)
 from services.dingtalk_spreadsheet import DingTalkSpreadSheetMCPService
 from utils.excel_writer import CASE_COLUMNS, ExcelWriter
 
 
+logger = logging.getLogger(__name__)
 _ROW_PREFIX = re.compile(r"^\[row=\d+\]\s?")
 _INVALID_FILENAME = re.compile(r'[\x00-\x1f\x7f-\x9f<>:"/\\|?*]')
 _WINDOWS_RESERVED = {
@@ -169,10 +176,14 @@ class DingTalkOutputWriter:
         try:
             self.lock_dir.mkdir(parents=True, exist_ok=True)
             with FileLock(str(lock_path)):
-                before_nodes = self._list_nodes_with_deadline(
-                    output_folder_id, time.monotonic() + max(self.poll_timeout_seconds, 0.001),
+                before_nodes = self._retry_transient(
+                    self.document_service,
+                    "list_nodes",
+                    lambda: self.document_service.list_nodes(output_folder_id),
                 )
                 before_ids = self._node_ids(before_nodes)
+                # 复制本身不具备幂等性，重放可能产生重复副本与遗留空文档；
+                # 网关若在复制阶段失败，直接透出真实错误，由 _poll_for_copy 确认已返回的副本。
                 copy_result = self.document_service.copy_document(
                     template_node_id,
                     output_folder_id,
@@ -188,9 +199,18 @@ class DingTalkOutputWriter:
                 )
 
                 doc_url = self._document_url(node_id)
-                self.document_service.rename_document(node_id, safe_title)
+                # 重命名到同一节点同一名称具备幂等性，可在初始化窗口内安全重试。
+                self._retry_transient(
+                    self.document_service,
+                    "rename_document",
+                    lambda: self.document_service.rename_document(node_id, safe_title),
+                )
 
-                sheets = self.spreadsheet_service.get_all_sheets(node_id)
+                sheets = self._retry_transient(
+                    self.spreadsheet_service,
+                    "get_all_sheets",
+                    lambda: self.spreadsheet_service.get_all_sheets(node_id),
+                )
                 if not isinstance(sheets, list) or not sheets:
                     raise DingTalkOutputError(node_id, doc_url, "未找到可写工作表")
                 sheet_id = sheets[0].get("sheetId")
@@ -198,18 +218,28 @@ class DingTalkOutputWriter:
                     raise DingTalkOutputError(node_id, doc_url, "工作表标识无效")
 
                 csv_text, expected_rows = self._serialize_cases(safe_cases)
-                self.spreadsheet_service.clear_range(
-                    node_id,
-                    sheet_id,
-                    _OUTPUT_CLEAR_RANGE,
-                    "content",
+                # 清除同一区域、以 allow_overwrite 从 A1 重放同一份 CSV 均为幂等写入；
+                # 只有网关明确返回临时初始化状态时才重放，永久错误快速失败。
+                self._retry_transient(
+                    self.spreadsheet_service,
+                    "clear_range",
+                    lambda: self.spreadsheet_service.clear_range(
+                        node_id,
+                        sheet_id,
+                        _OUTPUT_CLEAR_RANGE,
+                        "content",
+                    ),
                 )
-                self.spreadsheet_service.set_range_from_csv(
-                    node_id,
-                    sheet_id,
-                    "A1",
-                    csv_text,
-                    True,
+                self._retry_transient(
+                    self.spreadsheet_service,
+                    "set_range_from_csv",
+                    lambda: self.spreadsheet_service.set_range_from_csv(
+                        node_id,
+                        sheet_id,
+                        "A1",
+                        csv_text,
+                        True,
+                    ),
                 )
                 range_address = f"A1:K{len(safe_cases) + 1}"
                 self._poll_for_verified_readback(
@@ -246,7 +276,11 @@ class DingTalkOutputWriter:
         """Re-verify an already written remote result after a transient read."""
         doc_url = self._document_url(node_id)
         try:
-            sheets = self.spreadsheet_service.get_all_sheets(node_id)
+            sheets = self._retry_transient(
+                self.spreadsheet_service,
+                "get_all_sheets",
+                lambda: self.spreadsheet_service.get_all_sheets(node_id),
+            )
         except DingTalkMCPError as exc:
             raise DingTalkOutputError(
                 node_id, doc_url, f"钉钉已有输出重新验收失败：{exc}"
@@ -258,10 +292,14 @@ class DingTalkOutputWriter:
             raise DingTalkOutputError(node_id, doc_url, "工作表标识无效")
         range_address = f"A1:K{max(0, int(expected_case_count)) + 1}"
         try:
-            readback = self.spreadsheet_service.get_range_as_csv(
-                node_id,
-                sheet_id,
-                range_address,
+            readback = self._retry_transient(
+                self.spreadsheet_service,
+                "get_range_as_csv",
+                lambda: self.spreadsheet_service.get_range_as_csv(
+                    node_id,
+                    sheet_id,
+                    range_address,
+                ),
             )
             rows = self._verify_readback_shape(
                 readback,
@@ -303,7 +341,13 @@ class DingTalkOutputWriter:
 
         try:
             if safe_title is None:
-                safe_title = self._safe_output_title(self.document_service.get_document_name(node_id))
+                safe_title = self._safe_output_title(
+                    self._retry_transient(
+                        self.document_service,
+                        "get_document_info",
+                        lambda: self.document_service.get_document_name(node_id),
+                    )
+                )
             output_path = self._local_output_path(local_output_dir, safe_title)
             output_path = self._write_local_backup(output_path, safe_cases, safe_title)
         except Exception as exc:
@@ -343,15 +387,41 @@ class DingTalkOutputWriter:
         expected_rows: list[list[str]],
     ) -> None:
         deadline = time.monotonic() + max(self.poll_timeout_seconds, 0.001)
+        attempt = 0
         while True:
+            attempt_deadline = max(deadline, time.monotonic() + 0.001)
             try:
-                readback = self.spreadsheet_service.get_range_as_csv(
-                    node_id,
-                    sheet_id,
-                    range_address,
+                readback = self._call_with_deadline(
+                    self.spreadsheet_service,
+                    attempt_deadline,
+                    lambda: self.spreadsheet_service.get_range_as_csv(
+                        node_id,
+                        sheet_id,
+                        range_address,
+                    ),
                 )
                 self._verify_readback(readback, expected_rows)
                 return
+            except DingTalkMCPError as exc:
+                # 网关明确返回永久业务错误时快速失败，保留真实错误码与说明；
+                # 初始化等临时状态及无结构化码的回读异常继续在窗口内轮询。
+                if getattr(exc, "error_code", None) and not is_retryable_dingtalk_error(exc):
+                    raise
+                attempt += 1
+                if is_retryable_dingtalk_error(exc):
+                    if not self._sleep_before_retry(
+                        deadline,
+                        attempt,
+                        "get_range_as_csv",
+                        exc,
+                    ):
+                        raise
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                delay = self.poll_interval_seconds or 0.01
+                time.sleep(min(delay, remaining))
             except Exception:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -373,7 +443,13 @@ class DingTalkOutputWriter:
             0.001,
         )
         while True:
-            nodes = self._list_nodes_with_deadline(folder_id, deadline)
+            # 只读目录查询可安全重试初始化等临时错误，并沿用同一等待截止时间。
+            nodes = self._request_with_retry(
+                self.document_service,
+                deadline,
+                "list_nodes",
+                lambda: self.document_service.list_nodes(folder_id),
+            )
             visible_ids = self._node_ids(nodes)
             candidates = {
                 node_id: node
@@ -417,7 +493,12 @@ class DingTalkOutputWriter:
                     # 仅对旧版单页且没有名称字段的结果保留唯一差异兼容。
                     if paginated or getattr(nodes, "paginated", False) or item.get("name"):
                         name = item.get("name")
-                        info = self.document_service.get_document_info(template_id)
+                        info = self._request_with_retry(
+                            self.document_service,
+                            deadline,
+                            "get_document_info",
+                            lambda: self.document_service.get_document_info(template_id),
+                        )
                         if not isinstance(name, str) or not name.strip() or name != info.get("name"):
                             raise DingTalkOutputError(None, None, "无法确认模板副本名称，已停止写入")
                 return candidate_id
@@ -431,19 +512,91 @@ class DingTalkOutputWriter:
             delay = self.poll_interval_seconds or 0.01
             time.sleep(min(delay, remaining))
 
+    def _call_with_deadline(
+        self,
+        service: Any,
+        deadline: float,
+        action: Callable[[], Any],
+    ) -> Any:
+        """把阶段截止时间传播到单次请求，结束后始终清理，避免残留到后续调用。"""
+
+        setter = getattr(service, "set_request_deadline", None)
+        if callable(setter):
+            setter(deadline)
+        try:
+            return action()
+        finally:
+            if callable(setter):
+                setter(None)
+
+    def _sleep_before_retry(
+        self,
+        deadline: float,
+        attempt: int,
+        step: str,
+        error: DingTalkMCPError,
+    ) -> bool:
+        """按 poll_interval 有界等待；超过阶段截止时间返回 False 以透出真实错误。"""
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        delay = self.poll_interval_seconds or 0.01
+        sleep_for = min(delay, remaining)
+        # 仅记录步骤、次数、等待时长和脱敏错误码，不记录文档内容、地址或凭据。
+        logger.info(
+            "钉钉输出等待临时状态恢复：步骤=%s，第 %d 次重试，%.2f 秒后继续，错误码=%s",
+            step,
+            attempt,
+            sleep_for,
+            getattr(error, "error_code", None) or "未提供",
+        )
+        time.sleep(sleep_for)
+        return True
+
+    def _request_with_retry(
+        self,
+        service: Any,
+        deadline: float,
+        step: str,
+        action: Callable[[], Any],
+    ) -> Any:
+        """在共享截止时间内重试明确的临时业务错误；永久错误立即抛出。"""
+
+        attempt = 0
+        while True:
+            attempt_deadline = max(deadline, time.monotonic() + 0.001)
+            try:
+                return self._call_with_deadline(service, attempt_deadline, action)
+            except DingTalkMCPError as exc:
+                if not is_retryable_dingtalk_error(exc):
+                    raise
+                attempt += 1
+                if not self._sleep_before_retry(deadline, attempt, step, exc):
+                    # 超时后重抛最后一次真实错误，保留 errorCode/errorMsg。
+                    raise
+
+    def _retry_transient(
+        self,
+        service: Any,
+        step: str,
+        action: Callable[[], Any],
+    ) -> Any:
+        """复用 poll_timeout/poll_interval 对临时初始化错误做有界重试。"""
+
+        deadline = time.monotonic() + max(self.poll_timeout_seconds, 0.0)
+        return self._request_with_retry(service, deadline, step, action)
+
     def _list_nodes_with_deadline(
         self,
         folder_id: str,
         deadline: float,
     ) -> list[dict[str, Any]]:
-        setter = getattr(self.document_service, "set_request_deadline", None)
-        if callable(setter):
-            setter(deadline)
-        try:
-            return self.document_service.list_nodes(folder_id)
-        finally:
-            if callable(setter):
-                setter(None)
+        return self._call_with_deadline(
+            self.document_service,
+            deadline,
+            lambda: self.document_service.list_nodes(folder_id),
+        )
 
     @classmethod
     def _normalize_cases(

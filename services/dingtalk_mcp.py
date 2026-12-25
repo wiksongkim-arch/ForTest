@@ -24,14 +24,14 @@ def unwrap_tool_result(tool_name: str, result: object) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise DingTalkMCPError(f"{tool_name} 返回格式无效")
     if result.get("isError") is True:
-        raise DingTalkMCPError(f"{tool_name} 执行失败")
+        raise _is_error_envelope_failure(tool_name, _error_envelope_payload(result))
 
     if "structuredContent" in result:
         structured = result["structuredContent"]
         if not isinstance(structured, dict):
             raise DingTalkMCPError(f"{tool_name} 返回结构化内容无效")
         if structured.get("isError") is True:
-            raise DingTalkMCPError(f"{tool_name} 执行失败")
+            raise _is_error_envelope_failure(tool_name, structured)
         return structured
 
     if "content" in result:
@@ -69,7 +69,106 @@ def _gateway_failure_detail(payload: dict[str, Any]) -> str:
         value = payload.get(key)
         if isinstance(value, str) and value.strip():
             parts.append(redact_text(value.strip())[:limit])
+    if not parts:
+        # 兼容网关以 error 对象返回业务失败的 MCP 结果。
+        error = payload.get("error")
+        if isinstance(error, dict):
+            code = error.get("code")
+            if isinstance(code, (str, int)) and not isinstance(code, bool):
+                parts.append(redact_text(str(code).strip())[:120])
+            message = error.get("message")
+            if isinstance(message, str) and message.strip():
+                parts.append(redact_text(message.strip())[:300])
+        elif isinstance(error, str) and error.strip():
+            parts.append(redact_text(error.strip())[:300])
     return "：".join(parts)
+
+
+def _gateway_error_code(payload: dict[str, Any]) -> str | None:
+    """保留脱敏后的结构化 errorCode，避免仅靠截断文本猜测是否可重试。"""
+
+    candidates: list[object] = [payload.get("errorCode")]
+    error = payload.get("error")
+    if isinstance(error, dict):
+        candidates.append(error.get("code"))
+        candidates.append(error.get("errorCode"))
+    for value in candidates:
+        if isinstance(value, str) and value.strip():
+            safe = redact_text(value.strip())[:120]
+            if safe:
+                return safe
+    return None
+
+
+def _is_error_envelope_failure(
+    tool_name: str,
+    payload: dict[str, Any],
+) -> DingTalkMCPError:
+    """为 isError 信封保留脱敏错误码与说明，避免只透出通用失败文本。"""
+
+    detail = _gateway_failure_detail(payload)
+    message = (
+        f"{tool_name} 执行失败：{detail}" if detail else f"{tool_name} 执行失败"
+    )
+    return DingTalkMCPError(message, error_code=_gateway_error_code(payload))
+
+
+def _error_envelope_payload(result: dict[str, Any]) -> dict[str, Any]:
+    """从 isError 信封中取出结构化失败载荷，兼容 MCP 文本 JSON 内容。"""
+
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        return structured
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") != "text":
+                continue
+            text = item.get("text")
+            if not isinstance(text, str):
+                continue
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+    return result
+
+
+# 钉钉刚复制的表格存在异步初始化窗口；仅重试明确的初始化或暂时不可用状态。
+# 权限不足、节点不存在、参数错误、格式不支持等永久业务错误不在此列，必须快速失败。
+_TRANSIENT_ERROR_CODES = frozenset(
+    {
+        "invalidrequest.document.stillinitializing",
+        "invalidrequest.document.initializing",
+    }
+)
+_TRANSIENT_ERROR_NAMES = frozenset(
+    {
+        "stillinitializing",
+        "initializing",
+        "serviceunavailable",
+        "temporarilyunavailable",
+        "toomanyrequests",
+    }
+)
+
+
+def is_retryable_dingtalk_error(error: BaseException) -> bool:
+    """判断是否为明确可重试的钉钉临时错误，避免永久错误被误判。"""
+
+    code = getattr(error, "error_code", None)
+    if isinstance(code, str) and code.strip():
+        normalized = code.strip().casefold()
+        # 兼容网关在不同接口上给同一初始化状态加不同命名空间前缀。
+        return (
+            normalized in _TRANSIENT_ERROR_CODES
+            or normalized.rsplit(".", 1)[-1] in _TRANSIENT_ERROR_NAMES
+        )
+    # 旧网关未返回结构化 errorCode 时，只匹配已确认的初始化提示语。
+    message = str(error).casefold()
+    return "stillinitializing" in message or "still initializing" in message
 
 
 def require_success_result(tool_name: str, result: object) -> dict[str, Any]:
@@ -81,7 +180,7 @@ def require_success_result(tool_name: str, result: object) -> dict[str, Any]:
         message = (
             f"{tool_name} 执行失败：{detail}" if detail else f"{tool_name} 执行失败"
         )
-        raise DingTalkMCPError(message)
+        raise DingTalkMCPError(message, error_code=_gateway_error_code(payload))
     return payload
 
 
@@ -101,7 +200,8 @@ class DingTalkMCPClient(DingTalkMCPTransport):
                 self.call_tool(tool_name, arguments),
             )
         except DingTalkMCPError as exc:
-            raise DingTalkMCPError(str(exc)) from None
+            # 保留结构化错误码，同时继续断开异常链，避免原始响应进入回溯。
+            raise DingTalkMCPError(str(exc), error_code=exc.error_code) from None
         except Exception as exc:
             raise DingTalkMCPError(
                 f"{tool_name} 调用失败（{type(exc).__name__}）"

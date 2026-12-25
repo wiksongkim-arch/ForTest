@@ -23,9 +23,37 @@ _MAX_STREAM_BYTES = 32 * 1024 * 1024
 class DingTalkMCPError(RuntimeError):
     """面向上层的安全错误，禁止携带请求地址、密钥或服务端响应原文。"""
 
+    def __init__(self, message: str, *, error_code: str | None = None):
+        super().__init__(message)
+        # 保留脱敏且截断后的结构化错误码，供幂等步骤识别明确的临时状态；
+        # 不保留原始响应或错误说明全文，避免密钥或地址进入重试链路。
+        self.error_code = (
+            redact_text(error_code.strip())[:120]
+            if isinstance(error_code, str) and error_code.strip()
+            else None
+        )
+
 
 class _RequiresHandshake(Exception):
     """仅在无副作用的目录探测明确不兼容时发起旧协议握手。"""
+
+
+def _safe_error_code(value: object) -> str | None:
+    """提取脱敏截断后的错误码，供调用方精确判断可重试的临时错误。"""
+
+    if isinstance(value, str) and value.strip():
+        safe = redact_text(value.strip())[:120]
+        if safe:
+            return safe
+    return None
+
+
+def _error_object_code(error: object) -> str | None:
+    """仅提取字符串形式的 JSON-RPC 错误码，忽略泛化的数字错误码。"""
+
+    if isinstance(error, dict):
+        return _safe_error_code(error.get("code"))
+    return None
 
 
 def _error_object_detail(error: object) -> str:
@@ -44,15 +72,15 @@ def _error_object_detail(error: object) -> str:
     return "：".join(part for part in parts if part)
 
 
-def _response_error_detail(response: requests.Response) -> str:
-    """安全解析非 2xx 网关响应，保留可用于定位的真实错误码与说明。"""
+def _response_error_info(response: requests.Response) -> tuple[str, str | None]:
+    """安全解析非 2xx 网关响应，返回可展示详情与结构化错误码。"""
 
     try:
         payload = response.json()
     except Exception:
-        return ""
+        return "", None
     if not isinstance(payload, dict):
-        return ""
+        return "", None
     detail = _error_object_detail(payload.get("error"))
     # 兼容直接返回 errorCode/errorMsg 的网关错误结构，限制长度并统一脱敏。
     extra_parts: list[str] = []
@@ -62,7 +90,16 @@ def _response_error_detail(response: requests.Response) -> str:
             extra_parts.append(redact_text(value.strip())[:limit])
     if extra_parts and not detail:
         detail = "：".join(extra_parts)
-    return detail
+    error_code = _safe_error_code(payload.get("errorCode"))
+    if error_code is None:
+        error_code = _error_object_code(payload.get("error"))
+    return detail, error_code
+
+
+def _response_error_detail(response: requests.Response) -> str:
+    """保留既有详情提取入口，供展示与兼容调用复用。"""
+
+    return _response_error_info(response)[0]
 
 
 def _event_result(response: requests.Response, request_id: int, deadline: float) -> dict:
@@ -153,10 +190,11 @@ class DingTalkMCPTransport:
                 status_code = getattr(response, "status_code", None)
                 if isinstance(status_code, int) and status_code >= 400:
                     # 网关混合节点可能返回 HTTP 400 / JSON-RPC 错误；透出脱敏后的真实原因。
-                    detail = _response_error_detail(response)
+                    detail, error_code = _response_error_info(response)
                     suffix = f"：{detail}" if detail else ""
                     raise DingTalkMCPError(
-                        f"MCP 服务返回错误（HTTP {status_code}）{suffix}"
+                        f"MCP 服务返回错误（HTTP {status_code}）{suffix}",
+                        error_code=error_code,
                     )
                 response.raise_for_status()
                 if isinstance(status_code, int) and not 200 <= status_code < 300:
@@ -186,7 +224,10 @@ class DingTalkMCPTransport:
                     raise _RequiresHandshake
             detail = _error_object_detail(body.get("error"))
             suffix = f"：{detail}" if detail else ""
-            raise DingTalkMCPError(f"MCP 服务返回错误{suffix}")
+            raise DingTalkMCPError(
+                f"MCP 服务返回错误{suffix}",
+                error_code=_error_object_code(body.get("error")),
+            )
         result = body.get("result")
         if not isinstance(result, dict):
             raise DingTalkMCPError("MCP result 格式无效")
