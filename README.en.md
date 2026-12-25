@@ -4,7 +4,7 @@ English | [简体中文](./README.md)
 
 A native Windows desktop tool developed with the assistance of Codex for software test engineers, focused on Jenkins deployment, high-quality test case generation, and DingTalk event archiving.
 
-[Download ForTest-Fast](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225003) · [Report an issue](https://github.com/wiksongkim-arch/ForTest/issues) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
+[Download ForTest-Fast](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225004) · [Report an issue](https://github.com/wiksongkim-arch/ForTest/issues) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
 
 ## Introduction
 
@@ -12,9 +12,11 @@ ForTest-Fast is a Windows desktop tool developed with the assistance of Codex fo
 
 The current release is a fully native Windows x64 desktop application. It does not depend on a browser interface and does not start Streamlit, FastAPI, or a local web service. It contains **Jenkins Quick Deploy**, **Test Case Generation**, and **EIM Monitoring**.
 
-## v0.2.21.261225003 Highlights
+## v0.2.21.261225004 Highlights
 
 - Install alongside the [standard edition](https://github.com/wiksongkim-arch/ForTest/releases/latest). Fast keeps its own settings, saved credentials, startup entry and update channel. System environment variables and the local Codex login remain shared. Configure connections on first launch. Uninstalling Fast leaves the standard edition intact.
+- Fix reasoning effort and inference speed showing "Not applicable / Standard" for DeepSeek and other non-Codex models in capability-routed tasks: task details and logs now show the effective capability-aware values, and providers without the capability show a localized "Not applicable" in Simplified Chinese, Traditional Chinese and English.
+- Fix DeepSeek configurations in capability routing not applying the provider preset protections: saving and the settings editor now normalize DeepSeek to text-only and JSON Object output while sending `thinking` and `reasoning_effort`; legacy migrated flags no longer cause unsupported requests.
 - Surface redacted HTTP status and DingTalk gateway JSON-RPC error codes and messages when MCP calls fail, instead of reporting only an exception type; output failures now retain the real cause.
 - Align test case generation with the standard ForTest edition: golden regressions now cover section splitting, image allocation, prompts and model requests, structured validation, retries and fallback, template parsing, and Excel output.
 - Fix “Test Current Settings” in DingTalk document settings reporting “no worksheet” on gateway business failures. Worksheet listing, document content reads and output writing now surface redacted error codes and messages, and only report an empty template after a successful call with no sheets.
@@ -81,7 +83,7 @@ This roadmap describes the current direction of exploration and is not a commitm
 
 ### Installation and First Use
 
-1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225003) and download `ForTest-Fast-Windows-x64-Setup-0.2.21.261225003.exe`.
+1. Open [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225004) and download `ForTest-Fast-Windows-x64-Setup-0.2.21.261225004.exe`.
 2. When upgrading from `0.2.18` or earlier, download and run the new installer directly; those versions do not recognize dated iteration tags in their update checker.
 3. Compare the file against the SHA-256 value on the Release page, then run the installer. ForTest-Fast installs to the current user's directory by default and does not require administrator privileges.
 4. Start ForTest-Fast and complete the required setup shown on the home screen:

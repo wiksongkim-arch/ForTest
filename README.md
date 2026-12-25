@@ -4,7 +4,7 @@
 
 由 Codex 协助开发、面向软件测试工程师的 Windows 桌面工具，聚焦 Jenkins 快捷部署、高质量测试用例生成与钉钉事件归档。
 
-[下载 ForTest-Fast](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225003) · [提交问题](https://github.com/wiksongkim-arch/ForTest/issues) · [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
+[下载 ForTest-Fast](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225004) · [提交问题](https://github.com/wiksongkim-arch/ForTest/issues) · [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
 ## 简介
 
@@ -12,9 +12,11 @@ ForTest-Fast 是一款使用 Codex 参与开发、面向软件测试工程师的
 
 当前版本为纯 Windows x64 桌面应用，不依赖浏览器界面，也不会启动 Streamlit、FastAPI 或本地 Web 服务；目前包含 **Jenkins 快捷部署**、**测试用例生成**，以及 **EIM 监听**。
 
-## v0.2.21.261225003 更新摘要
+## v0.2.21.261225004 更新摘要
 
 - 可与[常规版](https://github.com/wiksongkim-arch/ForTest/releases/latest)并存。Fast 有独立的用户目录、应用保存的凭据、开机启动项和更新通道。系统环境变量和本机 Codex 登录仍可共用。首次使用请配置连接。卸载 Fast 会保留常规版及其数据。
+- 修复 DeepSeek 等非 Codex 模型在能力路由任务中“推理强度/推理速度”误显示为“不适用/标准”的问题：任务详情与日志现在按模型公开能力显示实际生效值，无此能力的厂商显示本地化“不适用”（简体、繁体、英文）。
+- 修复能力路由下 DeepSeek 配置未启用专属预设保护的问题：保存配置与设置弹窗会收敛为纯文本、JSON Object 输出，并继续发送 `thinking` 与 `reasoning_effort`；旧版迁移遗留的不兼容开关不再导致无效请求。
 - 修复钉钉输出与连接失败时只显示异常类型的问题：MCP 传输层透出脱敏后的 HTTP 状态、网关 JSON-RPC 错误码与说明，混合节点协议不兼容可直接定位；输出阶段失败会保留真实原因。
 - 用例生成逻辑与常规版 ForTest 对齐：以常规版黄金输出补齐标题拆分、图片分配、提示词与模型请求、结构化校验、重试降级、模板解析和 Excel 输出回归测试。
 - 修复钉钉文档配置“测试当前配置”在网关业务失败时误报“没有工作表”的问题：读取工作表、文档内容和输出写作会透出脱敏后的真实错误码与说明，仅在调用成功且确实为空时提示空模板。
@@ -81,7 +83,7 @@ EIM 监听使用固定校验、独立配置目录的 DWS v1.0.60 接收钉钉群
 
 ### 安装与首次使用
 
-1. 打开 [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225003)，下载 `ForTest-Fast-Windows-x64-Setup-0.2.21.261225003.exe`。
+1. 打开 [GitHub Releases](https://github.com/wiksongkim-arch/ForTest/releases/tag/fast-v0.2.21.261225004)，下载 `ForTest-Fast-Windows-x64-Setup-0.2.21.261225004.exe`。
 2. 从 `0.2.18` 或更早版本升级时，请直接下载并运行新版安装包；旧版更新检查尚不识别日期迭代标签。
 3. 对照 Release 页面提供的 SHA-256 校验值确认文件完整性，然后运行安装程序。ForTest-Fast 默认安装到当前用户目录，不要求管理员权限。
 4. 启动 ForTest-Fast，根据首页配置状态完成必要设置：

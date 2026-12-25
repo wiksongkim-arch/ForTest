@@ -10,7 +10,7 @@ from windows_native.release_version import parse_release_version
 def test_brand_and_version_resources_are_consistent():
     root = Path(__file__).resolve().parents[1]
     version = (root / "VERSION").read_text(encoding="utf-8").strip()
-    assert version == "0.2.21.261225003"
+    assert version == "0.2.21.261225004"
     assert (root / "ForTest.spec").exists()
     assert not (root / "QAQ.spec").exists()
     assert not (root / "ForTester.spec").exists()
@@ -89,6 +89,6 @@ def test_runtime_product_metadata_is_centralized():
     main = (root / "main.py").read_text(encoding="utf-8")
     window = (root / "ui" / "main_window.py").read_text(encoding="utf-8")
     assert 'PRODUCT_NAME = "ForTest-Fast"' in product
-    assert 'PRODUCT_VERSION = "0.2.21.261225003"' in product
+    assert 'PRODUCT_VERSION = "0.2.21.261225004"' in product
     assert "setApplicationName(PRODUCT_NAME)" in main
     assert "setWindowTitle(PRODUCT_NAME)" in window
