@@ -166,7 +166,7 @@ jobs:
           ## Highlights
 
           - Fix reasoning effort and inference speed showing "Not applicable / Standard" for DeepSeek and other non-Codex models in capability-routed tasks: task details and logs now show the effective capability-aware values, and providers without the capability show a localized "Not applicable" in Simplified Chinese, Traditional Chinese and English.
-          - Fix DeepSeek configurations in capability routing not applying the provider preset protections: saving and the settings editor now normalize DeepSeek to text-only and JSON Object output while sending `thinking` and `reasoning_effort`; legacy migrated flags no longer cause unsupported requests.
+          - Fix DeepSeek configurations in capability routing not applying the provider preset protections: saving and the settings editor now normalize DeepSeek to text-only and JSON Object output while sending ``thinking`` and ``reasoning_effort``; legacy migrated flags no longer cause unsupported requests.
           - Surface redacted DingTalk gateway error codes in document connection tests, template loading and output writing instead of reporting empty worksheets.
           - Surface redacted MCP HTTP status and gateway JSON-RPC error details when DingTalk requests fail, so output failures show the real cause instead of only an exception type.
           - Align Fast test case generation with the standard ForTest edition and lock the behavior with golden regressions for sections, prompts, model requests, validation, retries, templates, and Excel output.
