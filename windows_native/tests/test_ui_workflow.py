@@ -809,7 +809,7 @@ def test_default_eim_entry_and_full_version_fit_sidebar(app: QApplication, monke
         window.switch_page(2, refresh=False)
         assert window.stack.currentWidget() is window.eim_page
         label = window.findChild(QLabel, "versionLabel")
-        assert label.text() == "ForTest-Fast v0.2.21.261225004"
+        assert label.text() == "ForTest-Fast v0.2.21.261225005"
         assert label.wordWrap()
         # 完整版本文字必须在固定宽度侧栏内可见，不能与配置按钮互相挤压。
         bounds = label.fontMetrics().boundingRect(
@@ -1574,7 +1574,7 @@ def test_window_branding_is_compact_and_language_switches_immediately(workflow):
     window, _service, _manager, _theme = workflow
     assert window.windowTitle() == "ForTest-Fast"
     assert not window.findChildren(QLabel, "brandIcon")
-    assert any(label.text() == "ForTest-Fast v0.2.21.261225004" for label in window.findChildren(QLabel))
+    assert any(label.text() == "ForTest-Fast v0.2.21.261225005" for label in window.findChildren(QLabel))
 
     window.change_language("en_US")
     assert [window.nav_group.button(index).text() for index in range(4)] == [

@@ -6,7 +6,7 @@ on:
       tag:
         description: Existing annotated tag (v… or fast-v…)
         required: true
-        default: fast-v0.2.21.261225004
+        default: fast-v0.2.21.261225005
         type: string
 
 # 发布流程仅在发布步骤使用 GitHub 短期令牌，不保存长期凭据。
@@ -165,6 +165,7 @@ jobs:
 
           ## Highlights
 
+          - Fix intermittent DingTalk output failures while a copied template workbook is still initializing: transient gateway states such as ``invalidRequest.document.stillInitializing`` are retried with bounded waits on idempotent steps and redacted error codes are logged; timeouts still surface the real error code and message, while permission, missing-node and unsupported-format errors fail fast.
           - Fix reasoning effort and inference speed showing "Not applicable / Standard" for DeepSeek and other non-Codex models in capability-routed tasks: task details and logs now show the effective capability-aware values, and providers without the capability show a localized "Not applicable" in Simplified Chinese, Traditional Chinese and English.
           - Fix DeepSeek configurations in capability routing not applying the provider preset protections: saving and the settings editor now normalize DeepSeek to text-only and JSON Object output while sending ``thinking`` and ``reasoning_effort``; legacy migrated flags no longer cause unsupported requests.
           - Surface redacted DingTalk gateway error codes in document connection tests, template loading and output writing instead of reporting empty worksheets.
